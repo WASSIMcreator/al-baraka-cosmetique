@@ -9,7 +9,7 @@
     contentId: 'smart-bathroom-uv-bundle-2in1',
     productTitle: 'باقة التعقيم الذكي للحمام (2 في 1) - AL BARAKA ELECTRO',
     whatsappRaw: '212706828446',
-    metaPixelId: '4547426528828820',
+    metaPixelId: '1521469313162842',
     clarityId: 'zjbldc735u',
     endpoint: 'https://script.google.com/macros/s/AKfycbw9bqHm5sMdjRlY6XCopMk5S5Fnhsn74mLirwllox8x_ef28kxWh0Ja46yyI-K9q96yYA/exec',
     requestTimeoutMs: 20000,
