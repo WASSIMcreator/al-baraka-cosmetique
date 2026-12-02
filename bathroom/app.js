@@ -12,7 +12,7 @@
     metaPixelId: '4547426528828820',
     clarityId: 'zjbldc735u',
     endpoint: 'https://script.google.com/macros/s/AKfycbw9bqHm5sMdjRlY6XCopMk5S5Fnhsn74mLirwllox8x_ef28kxWh0Ja46yyI-K9q96yYA/exec',
-    requestTimeoutMs: 8000,
+    requestTimeoutMs: 20000,
     cooldownMs: 30000
   };
 
@@ -639,7 +639,6 @@
         var response = await fetch(CONFIG.endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          keepalive: true,
           signal: controller ? controller.signal : undefined,
           body: JSON.stringify(payload)
         });
