@@ -9,7 +9,7 @@
     name: 'Pack Beauté & Sommeil (Collagène + Mélatonine)',
     packs: {
       1: { q: 1, label: '1 Pack (كولاجين + ميلاتونين)', price: 250 },
-      2: { q: 2, label: '2 Packs (2 كولاجين + 2 ميلاتونين)', price: 450 }
+      2: { q: 2, label: '2 Packs (2 كولاجين + 2 ميلاتونين)', price: 400 }
     },
     script: 'https://script.google.com/macros/s/AKfycbw9bqHm5sMdjRlY6XCopMk5S5Fnhsn74mLirwllox8x_ef28kxWh0Ja46yyI-K9q96yYA/exec'
   };
