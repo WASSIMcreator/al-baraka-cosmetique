@@ -798,13 +798,27 @@ input, textarea, select {
 .comp-tbl {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
 }
 
 .comp-tbl th, .comp-tbl td {
-  padding: 11px 14px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: right;
-  font-size: 14px;
+  font-size: 13px;
+  word-wrap: break-word;
+}
+
+.comp-tbl th:first-child, .comp-tbl td:first-child { width: 48%; }
+.comp-tbl th:nth-child(2), .comp-tbl td:nth-child(2) { width: 27%; }
+.comp-tbl th:nth-child(3), .comp-tbl td:nth-child(3) { width: 25%; }
+.comp-tbl td.lat { display: table-cell; }
+
+@media (min-width: 600px) {
+  .comp-tbl th, .comp-tbl td {
+    padding: 12px 14px;
+    font-size: 14px;
+  }
 }
 
 .comp-tbl tr:last-child td {
