@@ -424,7 +424,10 @@
 
     let ok = false, serverErr = '';
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+    const slowTimer = setTimeout(() => {
+      if (isSubmitting && submitLabel) submitLabel.textContent = 'جاري تأكيد الطلب، لحظات فقط…';
+    }, 6000);
+    const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 30000) : null;
     const hpEl = document.getElementById('hpField');
 
     try {
@@ -456,6 +459,7 @@
     } catch (_) {
       serverErr = 'network';
     } finally {
+      clearTimeout(slowTimer);
       if (abortTimer) clearTimeout(abortTimer);
     }
 
@@ -469,6 +473,8 @@
       if (alertEl) {
         if (serverErr === 'too many' || serverErr === 'too many orders this hour') {
           alertEl.textContent = 'وصلتي للحد المسموح من الطلبات دابا. تقدري تكمّلي الطلب مباشرة عبر الواتساب:';
+        } else if (serverErr === 'missing fields') {
+          alertEl.textContent = 'عافاك تأكدي من المعلومات (الاسم، رقم هاتف مغربي صحيح، المدينة والعنوان) وعاودي الإرسال.';
         } else if (serverErr === 'busy') {
           alertEl.textContent = 'السيرفر مشغول شوية دابا، عاودي الضغط على الزر بعد ثواني أو اطلبي عبر الواتساب.';
         } else {
