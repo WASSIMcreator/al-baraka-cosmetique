@@ -116,6 +116,13 @@
   };
 
   const qs = new URLSearchParams(window.location.search);
+  // Early fbclid capture (survives in-page reloads even if _fbc cookie is blocked in IG/FB IAB)
+  const initialFbclid = qs.get('fbclid');
+  if (initialFbclid) {
+    const earlyFbc = 'fb.1.' + Date.now() + '.' + initialFbclid;
+    safeSessionSet('_fbc', earlyFbc);
+    safeStorageSet('_fbc', earlyFbc);
+  }
   const src = [qs.get('utm_source'), qs.get('utm_campaign'), qs.get('utm_content')].filter(Boolean).join(' / ');
   const waLink = (text) => 'https://wa.me/' + CONFIG.whatsapp + '?text=' + encodeURIComponent(text);
 
@@ -192,18 +199,34 @@
     if (el) el.href = waLink(waDefaultMsg);
   });
 
-  // Track InitiateCheckout & Contact
-  document.querySelectorAll('.js-scroll-order').forEach((el) => {
-    el.addEventListener('click', () => {
-      const pack = CONFIG.packs[getQty()] || CONFIG.packs[1];
-      track('InitiateCheckout', {
-        value: pack.price,
-        currency: 'MAD',
-        num_items: pack.q,
-        content_ids: [CONFIG.contentId],
-        content_type: 'product'
-      });
+  // Track InitiateCheckout (once per page load: first scroll-CTA click OR first form interaction) & Contact
+  let icFired = false;
+  const fireInitiateCheckout = () => {
+    if (icFired) return;
+    icFired = true;
+    const pack = CONFIG.packs[getQty()] || CONFIG.packs[1];
+    track('InitiateCheckout', {
+      value: pack.price,
+      currency: 'MAD',
+      num_items: pack.q,
+      content_ids: [CONFIG.contentId],
+      content_type: 'product'
     });
+  };
+
+  document.querySelectorAll('.js-scroll-order').forEach((el) => {
+    el.addEventListener('click', fireInitiateCheckout);
+  });
+
+  form?.addEventListener('focusin', (e) => {
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.id !== 'hpField') {
+      fireInitiateCheckout();
+    }
+  });
+  form?.addEventListener('input', (e) => {
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.id !== 'hpField') {
+      fireInitiateCheckout();
+    }
   });
 
   document.querySelectorAll('.js-wa-track').forEach((el) => {
@@ -211,20 +234,28 @@
   });
 
   // =========================================================================
-  // 4. Smart Sticky Bar (auto-hide on input focus, hero in view, or form in view)
+  // 4. Smart Sticky Bar (auto-hide on input focus, iOS keyboard, hero in view, or form in view)
   // =========================================================================
   const stickyBar = document.getElementById('stickyBar');
   const heroCta = document.getElementById('heroCta');
   const orderSection = document.getElementById('order-form');
-  let isInputFocused = false, isHeroVisible = true, isFormVisible = false;
+  let isInputFocused = false, isKeyboardOpen = false, isHeroVisible = true, isFormVisible = false;
 
   const syncSticky = () => {
     if (!stickyBar) return;
-    const shouldShow = !isInputFocused && !isHeroVisible && !isFormVisible;
+    const shouldShow = !isInputFocused && !isKeyboardOpen && !isHeroVisible && !isFormVisible;
     stickyBar.classList.toggle('is-visible', shouldShow);
     stickyBar.classList.toggle('is-hidden', !shouldShow);
     stickyBar.setAttribute('aria-hidden', String(!shouldShow));
   };
+
+  if (window.visualViewport) {
+    const syncViewport = () => {
+      isKeyboardOpen = window.visualViewport.height < window.innerHeight * 0.78;
+      syncSticky();
+    };
+    window.visualViewport.addEventListener('resize', syncViewport);
+  }
 
   form?.addEventListener('focusin', (e) => {
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) {
@@ -346,9 +377,12 @@
   const getFbc = () => {
     const c = safeCookieGet('_fbc');
     if (c) return c;
+    const sess = safeSessionGet('_fbc');
+    if (sess) return sess;
     const fbclid = qs.get('fbclid');
     if (fbclid) {
       const val = 'fb.1.' + Date.now() + '.' + fbclid;
+      safeSessionSet('_fbc', val);
       safeStorageSet('_fbc', val);
       return val;
     }
@@ -358,13 +392,24 @@
   const newOrderId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   let orderId = newOrderId();
 
+  const clearFieldErr = (id) => {
+    const el = document.getElementById(id);
+    const errEl = document.getElementById('err_' + id);
+    if (el) el.classList.remove('is-invalid');
+    if (errEl) errEl.textContent = '';
+  };
+
+  // Live validation feedback for typing & mobile autofill (input + change)
+  ['nom', 'tel', 'ville', 'adresse'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const onFieldEdit = () => clearFieldErr(id);
+    el.addEventListener('input', onFieldEdit);
+    el.addEventListener('change', onFieldEdit);
+  });
+
   const clearErrors = () => {
-    ['nom', 'tel', 'ville', 'adresse'].forEach((k) => {
-      const el = document.getElementById(k);
-      const errEl = document.getElementById('err_' + k);
-      if (el) el.classList.remove('is-invalid');
-      if (errEl) errEl.textContent = '';
-    });
+    ['nom', 'tel', 'ville', 'adresse'].forEach(clearFieldErr);
     const alertEl = document.getElementById('formAlert');
     if (alertEl) { alertEl.hidden = true; alertEl.textContent = ''; }
     const fbBox = document.getElementById('waFallbackBox');
@@ -446,7 +491,7 @@
           adresse,
           q,
           src,
-          hp: hpEl ? hpEl.value : '',
+          alb_hp_url: hpEl ? hpEl.value : '',
           fbp: getFbp(),
           fbc: getFbc(),
           event_source_url: window.location.href,

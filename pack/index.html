@@ -17,10 +17,11 @@
   <meta property="og:image" content="https://wassimcreator.github.io/al-baraka-cosmetique/pack/assets/pack-duo-hero.jpg">
   <meta name="twitter:card" content="summary_large_image">
 
-  <!-- Fonts: Cairo 400/600/700/800 -->
+  <!-- Fonts: Cairo 400/600/700/800 (non-blocking) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet"></noscript>
 
   <link rel="stylesheet" href="./styles.css">
 
@@ -112,16 +113,16 @@
             <span class="bundle-tag">باقة 2 في 1 · Beauty Sleep ✨</span>
             <div class="gallery-slides" id="gallerySlides">
               <figure class="gallery-slide is-active" data-index="0">
-                <img src="./assets/pack-duo-hero.jpg" alt="باقة الجمال والنوم العميق: كولاجين غوميز + ميلاتونين غوميز من AL BARAKA" width="600" height="600" fetchpriority="high">
+                <img id="galleryMainImg" src="./assets/pack-duo-hero.webp" alt="باقة الجمال والنوم العميق: كولاجين غوميز + ميلاتونين غوميز من AL BARAKA" width="600" height="600" fetchpriority="high" decoding="async">
               </figure>
               <figure class="gallery-slide" data-index="1">
-                <img src="./assets/collagen.webp" alt="كولاجين بحري غوميز للبشرة والشعر والأظافر" width="600" height="600" loading="lazy">
+                <img src="./assets/collagen.webp" alt="كولاجين بحري غوميز للبشرة والشعر والأظافر" width="600" height="600" loading="lazy" decoding="async">
               </figure>
               <figure class="gallery-slide" data-index="2">
-                <img src="./assets/melatonine-hero.webp" alt="ميلاتونين غوميز لنوم عميق واسترجاع طبيعي" width="600" height="600" loading="lazy">
+                <img src="./assets/melatonine-hero.webp" alt="ميلاتونين غوميز لنوم عميق واسترجاع طبيعي" width="600" height="600" loading="lazy" decoding="async">
               </figure>
               <figure class="gallery-slide slide-contain" data-index="3">
-                <img src="./assets/melatonine-bottle.webp" alt="علبة ميلاتونين غوميز الأصلية" width="600" height="600" loading="lazy">
+                <img src="./assets/melatonine-bottle.webp" alt="علبة ميلاتونين غوميز الأصلية" width="600" height="600" loading="lazy" decoding="async">
               </figure>
             </div>
             <button type="button" class="gallery-nav gallery-prev" id="galleryPrev" aria-label="الصورة السابقة">‹</button>
@@ -130,16 +131,16 @@
 
           <div class="gallery-thumbs" id="galleryThumbs" role="tablist" aria-label="معرض صور الباقة">
             <button type="button" class="thumb-btn is-active" data-slide="0" role="tab" aria-selected="true" aria-label="الباقة الكاملة 2 في 1">
-              <img src="./assets/pack-duo-hero.jpg" alt="" width="72" height="72">
+              <img src="./assets/thumb-pack-duo.webp" alt="" width="72" height="72" loading="lazy" decoding="async">
             </button>
             <button type="button" class="thumb-btn" data-slide="1" role="tab" aria-selected="false" aria-label="كولاجين غوميز">
-              <img src="./assets/collagen.webp" alt="" width="72" height="72">
+              <img src="./assets/thumb-collagen.webp" alt="" width="72" height="72" loading="lazy" decoding="async">
             </button>
             <button type="button" class="thumb-btn" data-slide="2" role="tab" aria-selected="false" aria-label="ميلاتونين غوميز">
-              <img src="./assets/melatonine-hero.webp" alt="" width="72" height="72">
+              <img src="./assets/thumb-melatonine-hero.webp" alt="" width="72" height="72" loading="lazy" decoding="async">
             </button>
             <button type="button" class="thumb-btn" data-slide="3" role="tab" aria-selected="false" aria-label="علبة الميلاتونين">
-              <img src="./assets/melatonine-bottle.webp" alt="" width="72" height="72">
+              <img src="./assets/thumb-melatonine-bottle.webp" alt="" width="72" height="72" loading="lazy" decoding="async">
             </button>
           </div>
         </div>
@@ -415,7 +416,7 @@
 
         <div class="order-card" id="orderCard">
           <form id="codForm" novalidate>
-            <input type="text" id="hpField" name="website" class="hp-field" tabindex="-1" autocomplete="off" aria-hidden="true">
+            <input type="text" id="hpField" name="alb_hp_url" class="hp-field" tabindex="-1" autocomplete="new-password" aria-hidden="true">
 
             <!-- Step 1: Bundle Selector -->
             <fieldset class="pack-fieldset">
