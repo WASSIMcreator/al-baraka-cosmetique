@@ -449,7 +449,8 @@
     const ville = resolveCity(villeRaw);
     const q = getQty();
     const pack = CONFIG.packs[q] || CONFIG.packs[1];
-    const eventId = 'lead_' + orderId;
+    const leadEventId = 'lead_' + orderId;
+    const purchaseEventId = 'pur_' + orderId;
 
     isSubmitting = true;
     submitBtn.disabled = true;
@@ -484,7 +485,8 @@
         body: JSON.stringify({
           product: CONFIG.product,
           id: orderId,
-          event_id: eventId,
+          event_id: leadEventId,
+          purchase_event_id: purchaseEventId,
           nom,
           tel: phone.local,
           ville,
@@ -535,15 +537,24 @@
       return;
     }
 
-    // Fire deduplicated browser Lead (NEVER Purchase on frontend)
+    // Fire deduplicated browser Lead + Purchase (matched with server CAPI via distinct eventIDs)
     track('Lead', {
       currency: 'MAD',
-      value: pack.price,
+      value: Number(pack.price),
       content_ids: [CONFIG.contentId],
       content_name: CONFIG.name,
       content_type: 'product',
       num_items: q
-    }, { eventID: eventId });
+    }, { eventID: leadEventId });
+
+    track('Purchase', {
+      value: Number(pack.price),
+      currency: 'MAD',
+      content_ids: [CONFIG.contentId],
+      content_name: CONFIG.name,
+      content_type: 'product',
+      num_items: q
+    }, { eventID: purchaseEventId });
 
     isSubmitting = false;
     submitBtn.disabled = false;

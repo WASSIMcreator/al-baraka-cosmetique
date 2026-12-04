@@ -582,7 +582,8 @@
       }
 
       var orderId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-      var eventId = generateEventId('lead');
+      var leadEventId = 'lead_' + orderId;
+      var purchaseEventId = 'pur_' + orderId;
       var utmSrc = getUtmSource();
       var fbp = getFbp();
       var fbc = getFbc();
@@ -601,7 +602,8 @@
       var payload = {
         product: CONFIG.product,
         id: orderId,
-        event_id: eventId,
+        event_id: leadEventId,
+        purchase_event_id: purchaseEventId,
         nom: fullName,
         full_name: fullName,
         tel: phoneParsed.local,
@@ -668,9 +670,9 @@
         return;
       }
 
-      // Valid submission succeeded: save cooldown + fire Lead ONLY (never Purchase client-side)
+      // Valid submission succeeded: save cooldown + fire deduplicated Lead + Purchase
       safeStorageSet('sessionStorage', 'albaraka_bathroom_last_order', String(Date.now()));
-      safeStorageSet('localStorage', 'albaraka_bathroom_last_event_id', eventId);
+      safeStorageSet('localStorage', 'albaraka_bathroom_last_event_id', leadEventId);
 
       if (!honeypot) {
         trackPixel('Lead', {
@@ -678,9 +680,18 @@
           content_name: pack.name,
           content_type: 'product',
           num_items: pack.qty,
-          value: pack.total,
+          value: Number(pack.total),
           currency: 'MAD'
-        }, { eventID: eventId });
+        }, { eventID: leadEventId });
+
+        trackPixel('Purchase', {
+          value: Number(pack.total),
+          currency: 'MAD',
+          content_ids: [CONFIG.contentId],
+          content_name: pack.name,
+          content_type: 'product',
+          num_items: pack.qty
+        }, { eventID: purchaseEventId });
       }
 
       setLoadingState(false);
