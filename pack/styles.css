@@ -167,6 +167,26 @@ input, textarea, select {
   gap: 8px;
 }
 
+.header-cta-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  background: var(--cta-green);
+  color: #FFFFFF;
+  font-size: 14px;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(22, 163, 74, 0.25);
+  transition: background-color 0.2s ease, transform 0.15s ease;
+}
+
+.header-cta-btn:hover, .header-cta-btn:focus-visible {
+  background: var(--cta-green-dark);
+}
+
 .header-wa-btn {
   display: inline-flex;
   align-items: center;
@@ -817,23 +837,36 @@ input, textarea, select {
 }
 
 .comp-tbl th, .comp-tbl td {
-  padding: 10px 8px;
+  padding: 10px 6px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: right;
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  vertical-align: middle;
   word-wrap: break-word;
 }
 
-.comp-tbl th:first-child, .comp-tbl td:first-child { width: 48%; }
+.comp-tbl th:first-child, .comp-tbl td:first-child { width: 46%; padding-right: 12px; }
 .comp-tbl th:nth-child(2), .comp-tbl td:nth-child(2) { width: 27%; }
-.comp-tbl th:nth-child(3), .comp-tbl td:nth-child(3) { width: 25%; }
-.comp-tbl td.lat { display: table-cell; }
+.comp-tbl th:nth-child(3), .comp-tbl td:nth-child(3) { width: 27%; padding-left: 10px; }
+.comp-tbl td.lat { display: table-cell; font-size: 12.5px; }
+
+.comp-tbl .th-sub {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-top: 2px;
+  direction: ltr;
+}
 
 @media (min-width: 600px) {
   .comp-tbl th, .comp-tbl td {
     padding: 12px 14px;
     font-size: 14px;
   }
+  .comp-tbl td.lat { font-size: 14px; }
+  .comp-tbl .th-sub { font-size: 11.5px; }
 }
 
 .comp-tbl tr:last-child td {
@@ -843,8 +876,9 @@ input, textarea, select {
 .comp-tbl thead th {
   background: #FAF8FB;
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 800;
+  white-space: normal;
 }
 
 .comp-tbl td:nth-child(2), .comp-tbl th:nth-child(2) {
@@ -852,6 +886,9 @@ input, textarea, select {
   font-weight: 800;
   color: var(--brand-primary);
   background: #FFF8FA;
+}
+
+.comp-tbl td:nth-child(2) {
   white-space: nowrap;
 }
 
@@ -865,6 +902,9 @@ input, textarea, select {
   text-align: center;
   color: var(--text-muted);
   font-weight: 700;
+}
+
+.comp-tbl td:nth-child(3) {
   white-space: nowrap;
 }
 
