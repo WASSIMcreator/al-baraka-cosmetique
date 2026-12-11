@@ -10,6 +10,7 @@
  *   - 'bundle'                 -> "Pack_Collagene_Melatonine_Orders" (279 / 500 DH · optional MO via BUNDLE_PRODUCT_ID + CAPI + Telegram)
  *   - 'sleep_vitc_pack'        -> "Pack_Sleep_VitC_Orders"          (239 / 429 DH · optional MO via SLEEP_VITC_PRODUCT_ID + CAPI + Telegram)
  *   - 'bathroom'               -> "Bathroom_Orders"                 (178/198/249/399 DH · COD Solutions + CAPI + Telegram)
+ *   - 'confort_maman'          -> "Confort_Maman_Orders"            (199 / 329 DH · CAPI + Telegram · 3-field COD)
  *   - ANY other `product` key  -> "Other_Orders"                    (client pack_name & price · CAPI + Telegram · zero lost orders!)
  *
  * Zero-Loss Architecture:
@@ -26,7 +27,7 @@
  *   5. 1-click Health Check: GET `<WEB_APP_URL>?action=health` (returns boolean config status, zero secrets).
  */
 
-var BACKEND_VERSION = '2.0.0';
+var BACKEND_VERSION = '2.1.0';
 
 // =====================================================================================
 // 1. GLOBAL CONFIGURATION
@@ -81,6 +82,12 @@ var PACK_CONFIGS = {
     defaultUrl: 'https://wassimcreator.github.io/al-baraka-cosmetique/pack-sleep-vitc/'
   }
 };
+
+// Confort Maman™ 3-in-1 Maternity Support Belt configuration
+var CONFORT_MAMAN_SHEET = 'Confort_Maman_Orders';
+var CONFORT_MAMAN_PRICES = { 1: 199, 2: 329 };
+var CONFORT_MAMAN_DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/confort-maman/';
+var CONFORT_MAMAN_DEFAULT_SIZE_NOTE = 'مقاس قابل للتعديل بالـ Velcro (3–10 أشهر وبعد الولادة)';
 
 // Future-proof generic fallback sheet
 var OTHER_SHEET_NAME = 'Other_Orders';
@@ -229,11 +236,24 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  var o;
-  try {
-    o = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-  } catch (_) {
-    return out({ ok: false, error: 'bad json' });
+  var o = null;
+  var raw = (e && e.postData && e.postData.contents) || '';
+  if (raw && raw.trim().charAt(0) === '{') {
+    try {
+      o = JSON.parse(raw);
+    } catch (_) {
+      o = null;
+    }
+  }
+  if (!o && e && e.parameter && Object.keys(e.parameter).length > 0) {
+    o = e.parameter;
+  }
+  if (!o) {
+    try {
+      o = JSON.parse(raw || '{}');
+    } catch (_) {
+      return out({ ok: false, error: 'bad json' });
+    }
   }
   var prod = String(o.product || '').trim().toLowerCase();
 
@@ -249,6 +269,9 @@ function doPost(e) {
   }
   if (prod === 'bathroom') {
     return handleBathroomPost_(o);
+  }
+  if (prod === 'confort_maman') {
+    return handleConfortMamanPost_(o);
   }
 
   // Future-proof generic fallback: NEVER drop or misroute unknown future products to Collagène
@@ -292,6 +315,7 @@ function getHealthStatus_() {
       'bundle',
       'sleep_vitc_pack',
       'bathroom',
+      'confort_maman',
       '* (Other_Orders generic fallback)'
     ]
   };
@@ -350,7 +374,7 @@ function notifyTelegram_(msg) {
 }
 
 function isHoneypot_(o) {
-  return !!(clean_(o.hp, 50) || clean_(o.alb_hp_url, 50) || clean_(o.website_url, 50));
+  return !!(clean_(o.hp, 50) || clean_(o.hp_website, 50) || clean_(o.alb_hp_url, 50) || clean_(o.website_url, 50));
 }
 
 // =====================================================================================
@@ -1086,6 +1110,164 @@ function handleBathroomPost_(o) {
 }
 
 // =====================================================================================
+// 7B. CONFORT MAMAN™ ORDER HANDLER -> "Confort_Maman_Orders" (3-field COD · 199/329 DH)
+// =====================================================================================
+function handleConfortMamanPost_(o) {
+  var nom = clean_(o.full_name || o.nom, 80);
+  var phone = normPhone_(o.phone || o.tel);
+  var ville = clean_(o.city || o.ville, 60);
+  var src = clean_(o.src, 120);
+  var rawPack = String(o.pack || o.pack_name || '');
+  var q = (o.q == 2 || /2x|قطعتين/.test(rawPack) || Number(o.price) >= 300) ? 2 : 1;
+  var total = CONFORT_MAMAN_PRICES[q];
+  var offerLabel = q === 2
+    ? 'قطعتين (2x) · Confort Maman 3-in-1'
+    : 'قطعة واحدة (1x) · Confort Maman 3-in-1';
+  var sizeNote = clean_(o.size_note, 160) || CONFORT_MAMAN_DEFAULT_SIZE_NOTE;
+  var rawId = String(o.order_id || o.id || '').replace(/[^\w-]/g, '').slice(0, 40);
+  var ref = rawId ? (rawId.indexOf('CM-') === 0 ? rawId : 'CM-' + rawId) : ('CM-auto_' + Date.now().toString(36));
+  var eventId = clean_(o.event_id || rawId, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
+  var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
+  var sourceUrl = clean_(o.event_source_url || o.source_url, 500) || CONFORT_MAMAN_DEFAULT_SOURCE_URL;
+  var sourceNotes = ['المقاس: ' + sizeNote, src ? ('UTM: ' + src) : ''].filter(Boolean).join(' | ');
+
+  if (isHoneypot_(o)) {
+    try {
+      var hpLock = LockService.getScriptLock();
+      if (hpLock.tryLock(10000)) {
+        try {
+          confortMamanSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total, 'SPAM?',
+            'Honeypot | ' + sourceNotes, '', ref || 'CM-hp', 'SKIP (honeypot)',
+            ref || 'CM-hp', '', '', '', safe_(sourceUrl), false, false, '', 'SKIP (honeypot)'
+          ]);
+        } finally { hpLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: true });
+  }
+
+  if (nom.length < 2 || !phone.valid || ville.length < 2) {
+    return out({ ok: false, error: 'missing fields' });
+  }
+
+  var cache = CacheService.getScriptCache();
+  if (cache.get('ref:' + ref)) {
+    return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, dedup: true });
+  }
+
+  var phoneKey = 'tel:cm:' + phone.e164;
+  var hourKey = 'hr:cm:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
+  var nPhone = +(cache.get(phoneKey) || 0);
+  var nHour = +(cache.get(hourKey) || 0);
+  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
+    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
+    try {
+      var limLock = LockService.getScriptLock();
+      if (limLock.tryLock(10000)) {
+        try {
+          confortMamanSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total, 'LIMITE',
+            limitErr + ' | ' + sourceNotes, '', ref, 'SKIP (limite)',
+            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)'
+          ]);
+        } finally { limLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: false, error: limitErr });
+  }
+
+  var city = null;
+  try { city = findCity_(ville); } catch (_) { city = null; }
+  var displayCity = city ? city.name : ville;
+
+  // 1) Atomic lock: dedup (Cache + Sheet Ref col) BEFORE appending -> zero duplicates from sendBeacon + fetch
+  var rowIndex = 0;
+  var isDup = false;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  try {
+    if (cache.get('ref:' + ref)) {
+      isDup = true;
+    } else {
+      var sh = confortMamanSheet_();
+      if (findRowInCol_(sh, 10, ref) > 1) {
+        cache.put('ref:' + ref, ref, 21600);
+        isDup = true;
+      } else {
+        cache.put('ref:' + ref, ref, 21600);
+        cache.put(phoneKey, String(nPhone + 1), 21600);
+        cache.put(hourKey, String(nHour + 1), 3600);
+        sh.appendRow([
+          new Date(), safe_(nom), "'" + phone.local, safe_(displayCity), offerLabel, total,
+          'Nouveau', safe_(sourceNotes), '', ref, '',
+          ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'PENDING'
+        ]);
+        rowIndex = sh.getLastRow();
+        try { sh.getRange(rowIndex, 7).setDataValidation(statutRule_()); } catch (_) {}
+      }
+    }
+  } finally {
+    lock.releaseLock();
+  }
+
+  if (isDup) {
+    return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, dedup: true });
+  }
+
+  // 2) Server-side Meta CAPI Lead
+  var lead = sendCapi_('Lead', {
+    eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
+    city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
+    userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: 'confort-maman-belt-3in1',
+    contentName: 'Confort Maman 3-in-1 Maternity Support Belt'
+  });
+
+  // 3) Instant Telegram alert via unified notifyTelegram_
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgMsg =
+      '🌸 NOUVELLE COMMANDE CONFORT MAMAN™\n\n' +
+      '👤 Nom: ' + nom + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + (displayCity || ville) + '\n' +
+      '📦 Offre: ' + offerLabel + ' — 💰 ' + total + ' DH\n' +
+      '📏 المقاس: ' + sizeNote + '\n' +
+      '💬 WhatsApp: https://wa.me/' + phone.e164 + '\n' +
+      '📲 Source: ' + (src || 'Direct') + '\n' +
+      '🔖 Réf: ' + ref;
+    tg = notifyTelegram_(tgMsg);
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('confort_maman telegram: ' + tgErr);
+  }
+
+  // 4) Update Sheet row with CAPI + Telegram status
+  if (rowIndex > 1) {
+    var lock2 = LockService.getScriptLock();
+    try {
+      if (lock2.tryLock(20000)) {
+        var sh2 = confortMamanSheet_();
+        if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
+        if (rowIndex > 1) {
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+        }
+      }
+    } catch (rowErr) {
+      console.warn('confort_maman row update: ' + rowErr);
+    } finally {
+      try { lock2.releaseLock(); } catch (_) {}
+    }
+  }
+
+  return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, capi: lead.ok, telegram: tg.ok });
+}
+
+// =====================================================================================
 // 8. FUTURE-PROOF GENERIC FALLBACK HANDLER -> "Other_Orders"
 //    Any unknown `product` key (e.g. 'omega3_pack') is NEVER dropped or misrouted.
 // =====================================================================================
@@ -1300,6 +1482,7 @@ function handleStatusEdit(e) {
     name === MEL_SHEET_NAME ||
     name === PACK_GUMMIES_SHEET ||
     name === PACK_SLEEP_VITC_SHEET ||
+    name === CONFORT_MAMAN_SHEET ||
     name === OTHER_SHEET_NAME
   );
   var isBath = (name === BATH_SHEET_NAME);
@@ -1352,6 +1535,10 @@ function standardStatusRow_(sh, c, r, sheetName) {
     contentId = PACK_CONFIGS.sleep_vitc_pack.contentId;
     contentName = PACK_CONFIGS.sleep_vitc_pack.contentName;
     defaultUrl = PACK_CONFIGS.sleep_vitc_pack.defaultUrl;
+  } else if (sheetName === CONFORT_MAMAN_SHEET) {
+    contentId = 'confort-maman-belt-3in1';
+    contentName = 'Confort Maman 3-in-1 Maternity Support Belt';
+    defaultUrl = CONFORT_MAMAN_DEFAULT_SOURCE_URL;
   } else if (sheetName === OTHER_SHEET_NAME) {
     contentId = String(get('Product') || 'other-product');
     contentName = offerText || contentId;
@@ -1575,6 +1762,10 @@ function bathSheet_() {
   return ensureStandardSheet_(BATH_SHEET_NAME, BATH_HEAD);
 }
 
+function confortMamanSheet_() {
+  return ensureStandardSheet_(CONFORT_MAMAN_SHEET, MEL_HEAD);
+}
+
 function otherSheet_() {
   return ensureStandardSheet_(OTHER_SHEET_NAME, OTHER_HEAD);
 }
@@ -1605,7 +1796,7 @@ function setupTracking() {
   var sh = sheet_(), c = trackCols_(sh), last = sh.getLastRow();
   if (last >= 2) sh.getRange(2, c.statut, last - 1, 1).setDataValidation(statutRule_());
 
-  var stdSheets = [MEL_SHEET_NAME, PACK_GUMMIES_SHEET, PACK_SLEEP_VITC_SHEET, BATH_SHEET_NAME, OTHER_SHEET_NAME];
+  var stdSheets = [MEL_SHEET_NAME, PACK_GUMMIES_SHEET, PACK_SLEEP_VITC_SHEET, BATH_SHEET_NAME, CONFORT_MAMAN_SHEET, OTHER_SHEET_NAME];
   var ss = SpreadsheetApp.getActive();
   stdSheets.forEach(function (name) {
     var s = ss.getSheetByName(name);
