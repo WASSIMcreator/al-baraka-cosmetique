@@ -1663,10 +1663,9 @@ function resolveMoProductId_(propName, refCode, debugOut) {
   }
   var target = String(refCode).trim().toUpperCase();
   var urls = [
-    API + '/products?search=' + encodeURIComponent(target),
+    API + '/products/options',
     API + '/products',
-    API + '/products?page=1&limit=100',
-    API + '/products?page=2&limit=100'
+    API + '/products?search=' + encodeURIComponent(target)
   ];
   for (var u = 0; u < urls.length; u++) {
     try {
