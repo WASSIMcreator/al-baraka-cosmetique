@@ -77,6 +77,7 @@ var PACK_CONFIGS = {
     label2: '2 Packs (2 Sleep Melatonin + 2 Vitamine C)',
     tgTitle: '🌙 NOUVELLE COMMANDE PACK SLEEP MELATONIN + VIT C',
     moProp: 'SLEEP_VITC_PRODUCT_ID',
+    moRef: 'PRD-J5MLZU8J',
     defaultUrl: 'https://wassimcreator.github.io/al-baraka-cosmetique/pack-sleep-vitc/'
   }
 };
@@ -210,6 +211,17 @@ function doGet(e) {
   }
   if (action === 'health') {
     return out(getHealthStatus_());
+  }
+  if (action === 'resolve_products') {
+    var svId = resolveMoProductId_(PACK_CONFIGS.sleep_vitc_pack.moProp, PACK_CONFIGS.sleep_vitc_pack.moRef);
+    return out({
+      ok: true,
+      sleep_vitc_pack: {
+        ref: PACK_CONFIGS.sleep_vitc_pack.moRef,
+        resolved: !!svId,
+        prices: PACK_CONFIGS.sleep_vitc_pack.prices
+      }
+    });
   }
   return out({ ok: true, version: BACKEND_VERSION });
 }
@@ -765,9 +777,9 @@ function handlePackPost_(o, prodKey) {
     lock.releaseLock();
   }
 
-  // 2) Optional COD Marque Online forwarding (runs automatically once Script Property is set)
+  // 2) COD Marque Online forwarding (auto-resolves UUID from moRef e.g. PRD-J5MLZU8J & caches in Script Properties)
   var moStatus = 'SHEET ONLY', moOrderNumber = '';
-  var moProdId = (PropertiesService.getScriptProperties().getProperty(cfg.moProp) || '').trim();
+  var moProdId = resolveMoProductId_(cfg.moProp, cfg.moRef);
   if (moProdId && key_()) {
     try {
       var res = UrlFetchApp.fetch(API + '/orders', {
@@ -1629,4 +1641,46 @@ function testCapi() {
     userAgent: 'AppsScript-Test'
   });
   Logger.log(status.text);
+}
+
+
+// =====================================================================================
+// Auto-resolve COD Marque Online product UUID by reference (e.g. PRD-J5MLZU8J)
+// Caches the resolved UUID in ScriptProperties so subsequent orders are instant.
+// =====================================================================================
+function resolveMoProductId_(propName, refCode) {
+  var props = PropertiesService.getScriptProperties();
+  var existing = String(props.getProperty(propName) || '').trim();
+  if (existing) return existing;
+  if (!refCode || !key_()) return '';
+  try {
+    var target = String(refCode).trim().toUpperCase();
+    var res = UrlFetchApp.fetch(API + '/products?limit=200', {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + key_() }
+    });
+    if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) return '';
+    var data = JSON.parse(res.getContentText() || '{}');
+    var list = Array.isArray(data)
+      ? data
+      : (data.data || data.products || data.items || data.results || []);
+    if (!Array.isArray(list)) return '';
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i] || {};
+      var refs = [p.reference, p.ref, p.sku, p.code, p.productReference, p.id];
+      for (var j = 0; j < refs.length; j++) {
+        if (String(refs[j] || '').trim().toUpperCase() === target) {
+          var foundId = String(p.id || p._id || p.productId || '').trim();
+          if (foundId) {
+            props.setProperty(propName, foundId);
+            return foundId;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('resolveMoProductId_(' + refCode + '): ' + err);
+  }
+  return '';
 }
