@@ -213,13 +213,15 @@ function doGet(e) {
     return out(getHealthStatus_());
   }
   if (action === 'resolve_products') {
-    var svId = resolveMoProductId_(PACK_CONFIGS.sleep_vitc_pack.moProp, PACK_CONFIGS.sleep_vitc_pack.moRef);
+    var dbg = {};
+    var svId = resolveMoProductId_(PACK_CONFIGS.sleep_vitc_pack.moProp, PACK_CONFIGS.sleep_vitc_pack.moRef, dbg);
     return out({
       ok: true,
       sleep_vitc_pack: {
         ref: PACK_CONFIGS.sleep_vitc_pack.moRef,
         resolved: !!svId,
-        prices: PACK_CONFIGS.sleep_vitc_pack.prices
+        prices: PACK_CONFIGS.sleep_vitc_pack.prices,
+        debug: dbg
       }
     });
   }
@@ -1648,39 +1650,61 @@ function testCapi() {
 // Auto-resolve COD Marque Online product UUID by reference (e.g. PRD-J5MLZU8J)
 // Caches the resolved UUID in ScriptProperties so subsequent orders are instant.
 // =====================================================================================
-function resolveMoProductId_(propName, refCode) {
+function resolveMoProductId_(propName, refCode, debugOut) {
   var props = PropertiesService.getScriptProperties();
   var existing = String(props.getProperty(propName) || '').trim();
-  if (existing) return existing;
-  if (!refCode || !key_()) return '';
-  try {
-    var target = String(refCode).trim().toUpperCase();
-    var res = UrlFetchApp.fetch(API + '/products?limit=200', {
-      method: 'get',
-      muteHttpExceptions: true,
-      headers: { Authorization: 'Bearer ' + key_() }
-    });
-    if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) return '';
-    var data = JSON.parse(res.getContentText() || '{}');
-    var list = Array.isArray(data)
-      ? data
-      : (data.data || data.products || data.items || data.results || []);
-    if (!Array.isArray(list)) return '';
-    for (var i = 0; i < list.length; i++) {
-      var p = list[i] || {};
-      var refs = [p.reference, p.ref, p.sku, p.code, p.productReference, p.id];
-      for (var j = 0; j < refs.length; j++) {
-        if (String(refs[j] || '').trim().toUpperCase() === target) {
+  if (existing) {
+    if (debugOut) debugOut.source = 'cached';
+    return existing;
+  }
+  if (!refCode || !key_()) {
+    if (debugOut) debugOut.err = 'missing ref or key';
+    return '';
+  }
+  var target = String(refCode).trim().toUpperCase();
+  var urls = [
+    API + '/products?search=' + encodeURIComponent(target),
+    API + '/products',
+    API + '/products?page=1&limit=100',
+    API + '/products?page=2&limit=100'
+  ];
+  for (var u = 0; u < urls.length; u++) {
+    try {
+      var res = UrlFetchApp.fetch(urls[u], {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + key_() }
+      });
+      var code = res.getResponseCode();
+      var txt = res.getContentText() || '';
+      if (debugOut && u === 0) {
+        debugOut.firstStatus = code;
+        debugOut.firstSnippet = txt.slice(0, 220);
+      }
+      if (code < 200 || code >= 300) continue;
+      var data = JSON.parse(txt || '{}');
+      var list = Array.isArray(data)
+        ? data
+        : (data.data && Array.isArray(data.data) ? data.data
+          : (data.data && Array.isArray(data.data.products) ? data.data.products
+          : (data.data && Array.isArray(data.data.items) ? data.data.items
+          : (data.products || data.items || data.results || []))));
+      if (!Array.isArray(list)) continue;
+      if (debugOut) debugOut['count_' + u] = list.length;
+      for (var i = 0; i < list.length; i++) {
+        var p = list[i] || {};
+        if (JSON.stringify(p).toUpperCase().indexOf(target) !== -1) {
           var foundId = String(p.id || p._id || p.productId || '').trim();
           if (foundId) {
             props.setProperty(propName, foundId);
+            if (debugOut) debugOut.matchedUrl = urls[u];
             return foundId;
           }
         }
       }
+    } catch (err) {
+      if (debugOut) debugOut['err_' + u] = String(err).slice(0, 120);
     }
-  } catch (err) {
-    console.warn('resolveMoProductId_(' + refCode + '): ' + err);
   }
   return '';
 }
