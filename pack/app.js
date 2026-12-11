@@ -8,7 +8,7 @@
     contentId: 'pack-collagene-melatonine',
     name: 'Pack Beauté & Sommeil (Collagène + Mélatonine)',
     packs: {
-      1: { q: 1, label: '1 Pack (كولاجين + ميلاتونين)', price: 300 },
+      1: { q: 1, label: '1 Pack (كولاجين + ميلاتونين)', price: 279 },
       2: { q: 2, label: '2 Packs (2 كولاجين + 2 ميلاتونين)', price: 500 }
     },
     script: 'https://script.google.com/macros/s/AKfycbw9bqHm5sMdjRlY6XCopMk5S5Fnhsn74mLirwllox8x_ef28kxWh0Ja46yyI-K9q96yYA/exec'
@@ -193,7 +193,7 @@
 
   form?.querySelectorAll('input[name="q"]').forEach((r) => r.addEventListener('change', syncPackUI));
 
-  const waDefaultMsg = 'سلام، بغيت نعرف كثر أو نطلب باقة الجمال والنوم العميق (كولاجين + ميلاتونين · 300 درهم) من AL BARAKA';
+  const waDefaultMsg = 'سلام، بغيت نعرف كثر أو نطلب باقة الجمال والنوم العميق (كولاجين + ميلاتونين · 279 درهم) من AL BARAKA';
   ['waHeaderLink', 'waHeroBtn', 'waHelpFormLink', 'waHelpFaqLink', 'waFooterLink', 'waStickyBtn', 'waFloatDesktop'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.href = waLink(waDefaultMsg);
