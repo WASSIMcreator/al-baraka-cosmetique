@@ -268,11 +268,16 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:20px 0}
 
 <script>
 const CONFIG = {
+  product: 'collagene',
   whatsapp: '212706828446',
   metaPixel: '4547426528828820',
   contentId: 'collagene-25',
   name: 'Collagène marin · 25 gommes',
   prices: {1: 195, 2: 350},
+  packs: {
+    1: { q: 1, label: 'علبة وحدة (25 حبة جيلي)', price: 195 },
+    2: { q: 2, label: 'جوج علب (50 حبة جيلي)', price: 350 }
+  },
   script: 'https://script.google.com/macros/s/AKfycbw9bqHm5sMdjRlY6XCopMk5S5Fnhsn74mLirwllox8x_ef28kxWh0Ja46yyI-K9q96yYA/exec'
 };
 
@@ -361,21 +366,37 @@ const AR_CITY_LIST = [
 ];
 
 const track = (ev, data, opts) => { try { if (window.fbq) opts ? fbq('track', ev, data || {}, opts) : fbq('track', ev, data || {}); } catch (e) {} };
-const waLink = txt => 'https://api.whatsapp.com/send?phone=' + CONFIG.whatsapp + '&text=' + encodeURIComponent(txt);
-const getCookie = n => { const m = document.cookie.match(new RegExp('(?:^|; )' + n + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : ''; };
+const waLink = txt => 'https://wa.me/' + CONFIG.whatsapp + '?text=' + encodeURIComponent(txt);
+const getCookie = n => { try { const m = document.cookie.match(new RegExp('(?:^|; )' + n + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : ''; } catch (e) { return ''; } };
+const safeStoreGet = k => { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } };
+const safeStoreSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const safeSessGet = k => { try { return sessionStorage.getItem(k) || ''; } catch (e) { return ''; } };
+const safeSessSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (e) {} };
 const qs = new URLSearchParams(location.search);
-let fallbackFbp = '';
+const initFbclid = qs.get('fbclid');
+if (initFbclid) {
+  const earlyFbc = 'fb.1.' + Date.now() + '.' + initFbclid;
+  safeSessSet('_fbc', earlyFbc);
+  safeStoreSet('_fbc', earlyFbc);
+}
 const getFbp = () => {
   const c = getCookie('_fbp');
-  if (c) return c;
-  if (!fallbackFbp) fallbackFbp = 'fb.1.' + Date.now() + '.' + Math.floor(1000000000 + Math.random() * 9000000000);
-  return fallbackFbp;
+  if (c) { safeStoreSet('_fbp', c); return c; }
+  return safeStoreGet('_fbp');
 };
 const getFbc = () => {
   const c = getCookie('_fbc');
-  if (c) return c;
+  if (c) { safeSessSet('_fbc', c); safeStoreSet('_fbc', c); return c; }
+  const sess = safeSessGet('_fbc');
+  if (sess) return sess;
   const fbclid = qs.get('fbclid');
-  return fbclid ? ('fb.1.' + Date.now() + '.' + fbclid) : '';
+  if (fbclid) {
+    const val = 'fb.1.' + Date.now() + '.' + fbclid;
+    safeSessSet('_fbc', val);
+    safeStoreSet('_fbc', val);
+    return val;
+  }
+  return safeStoreGet('_fbc');
 };
 
 // Optional manual WhatsApp links open in a new tab so users never lose the landing page
@@ -424,7 +445,7 @@ if ('IntersectionObserver' in window) {
     syncFloating();
   }, { threshold: 0.05 }).observe(document.getElementById('order'));
 }
-f.addEventListener('focusin', () => { formFocused = true; syncFloating(); fireIC(); });
+f.addEventListener('focusin', e => { if (e.target && e.target.id === 'hpField') return; formFocused = true; syncFloating(); fireIC(); });
 f.addEventListener('focusout', () => setTimeout(() => {
   formFocused = f.contains(document.activeElement);
   syncFloating();
@@ -487,7 +508,7 @@ function mergeMoCities(names) {
   cityItems = Array.from(byLat.values());
 }
 
-fetch(CONFIG.script + '?action=cities').then(r => r.json()).then(d => {
+fetch(CONFIG.script + '?action=cities', { redirect: 'follow' }).then(r => r.json()).then(d => {
   if (d && Array.isArray(d.cities) && d.cities.length) mergeMoCities(d.cities);
 }).catch(() => {});
 
@@ -600,10 +621,11 @@ f.addEventListener('submit', async e => {
   }
   const ville = resolveCity(villeRaw);
   err.textContent = '';
-  const q = qty(), total = CONFIG.prices[q];
+  const q = qty(), pack = CONFIG.packs[q] || CONFIG.packs[1], total = Number(pack.price);
   // Same event_id for the browser Lead and the server CAPI Lead: Meta keeps one of the two.
   // It stays the same if the client retries this order, and changes only for a new order.
   const eventId = 'lead_' + orderId;
+  const purchaseEventId = 'pur_' + orderId;
   isSubmitting = true;
   submitBtn.disabled = true;
   submitBtn.innerHTML = '<span class="spin" aria-hidden="true"></span>جاري الإرسال…';
@@ -613,42 +635,65 @@ f.addEventListener('submit', async e => {
     'الاسم: ' + nom, 'الهاتف: ' + phone.local, 'المدينة: ' + ville, 'العنوان: ' + adresse,
     src ? 'المصدر: ' + src : ''].filter(Boolean).join('\n');
 
+  const hpEl = document.getElementById('hpField');
+  const payload = {
+    product: CONFIG.product,
+    pack_name: pack.label,
+    price: total,
+    q,
+    id: orderId,
+    event_id: eventId,
+    purchase_event_id: purchaseEventId,
+    nom,
+    tel: phone.local,
+    ville,
+    adresse,
+    src,
+    alb_hp_url: hpEl ? hpEl.value : '',
+    fbp: getFbp(),
+    fbc: getFbc(),
+    event_source_url: location.href,
+    user_agent: navigator.userAgent
+  };
+
+  const postOnce = async () => {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
+    try {
+      const r = await fetch(CONFIG.script, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        redirect: 'follow',
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify(payload)
+      });
+      if (!r.ok) return { ok: false, error: 'network', transient: true };
+      const j = await r.json();
+      if (j && j.ok === true) return { ok: true, error: '', transient: false };
+      const errCode = j && j.error ? String(j.error) : 'server';
+      return { ok: false, error: errCode, transient: errCode === 'busy' || errCode === 'server' };
+    } catch (_) {
+      return { ok: false, error: 'network', transient: true };
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
+    }
+  };
+
   let ok = false, serverErr = '';
-  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const slowTimer = setTimeout(() => {
     if (isSubmitting) err.textContent = 'جاري تأكيد طلبك، المرجو الانتظار ثواني…';
   }, 5000);
-  const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
-  const hpEl = document.getElementById('hpField');
   try {
-    const r = await fetch(CONFIG.script, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      signal: ctrl ? ctrl.signal : undefined,
-      body: JSON.stringify({
-        id: orderId,
-        event_id: eventId,
-        nom,
-        tel: phone.local,
-        ville,
-        adresse,
-        q,
-        src,
-        hp: hpEl ? hpEl.value : '',
-        fbp: getFbp(),
-        fbc: getFbc(),
-        event_source_url: location.href,
-        user_agent: navigator.userAgent
-      })
-    });
-    const j = await r.json();
-    ok = j && j.ok === true;
-    if (!ok && j && j.error) serverErr = String(j.error);
-  } catch (_) {
-    serverErr = 'network';
+    let res = await postOnce();
+    if (!res.ok && res.transient) {
+      if (isSubmitting) err.textContent = 'جاري إعادة المحاولة…';
+      await new Promise(resolve => setTimeout(resolve, 900));
+      res = await postOnce();
+    }
+    ok = res.ok;
+    serverErr = res.error;
   } finally {
     clearTimeout(slowTimer);
-    if (abortTimer) clearTimeout(abortTimer);
   }
 
   if (!ok) {
@@ -673,7 +718,7 @@ f.addEventListener('submit', async e => {
 
   // Browser LEAD only, once the Apps Script has saved the order. NEVER Purchase here: it is cash on
   // delivery, nobody has paid yet. The Purchase is sent by the script when the row's statut becomes Confirmé (or Livré fallback).
-  track('Lead', { currency: 'MAD', value: total }, { eventID: eventId });
+  track('Lead', { currency: 'MAD', value: total, content_ids: [CONFIG.contentId], content_name: CONFIG.name, content_type: 'product', num_items: q }, { eventID: eventId });
 
   isSubmitting = false;
   orderId = newOrderId();

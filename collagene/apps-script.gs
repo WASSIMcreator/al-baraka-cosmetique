@@ -1,37 +1,113 @@
 /**
- * AL BARAKA · Collagène marin 25 gommes
- * Receives orders from collagene/index.html, writes them FIRST to the
- * "Commandes Collagène" sheet (guaranteed backup), then creates them in
- * COD Marque Online (app.codmarqueonline.ma) and sends Meta Conversions API
- * events (Pixel 4547426528828820):
- *   - New order (doPost)               -> LEAD only (same event_id as the browser Lead).
- *   - "statut" set to Confirmé by hand -> PURCHASE, once per row (handleStatusEdit).
- *   - "statut" set to Livré by hand    -> PURCHASE only if none was sent yet (order never
- *                                         confirmed). Expédié / Livré after Confirmé send nothing.
- * A new order is never a Purchase: it is cash on delivery, nobody has paid yet.
+ * =====================================================================================
+ * AL BARAKA · Canonical Multi-Product COD Backend (Google Apps Script)
+ * Single Source of Truth: backend/Code.gs
+ * =====================================================================================
  *
- * Setup (once):
- *  1. Open the Google Sheet > Extensions > Apps Script, paste this file.
- *  2. Project Settings (gear) > Script properties:
- *       - MO_API_KEY = <your Marque Online API key>
- *       - META_CAPI_TOKEN = <your Meta CAPI access token for Pixel 4547426528828820>
- *       - META_TEST_EVENT_CODE = <optional TEST12345 while testing; delete when live>
- *  3. Run setupTracking() once (adds the tracking columns and the statut list).
- *  4. Triggers (clock icon) > Add trigger > handleStatusEdit / Head / From spreadsheet / On edit.
- *  5. Deploy > Manage deployments > pencil icon > Version: New version > Deploy.
+ * Supported products (routed via JSON payload `product` field):
+ *   - 'collagene' (or omitted) -> "Commandes Collagène"             (195 / 350 DH · Marque Online + CAPI + Telegram)
+ *   - 'melatonine'             -> "Melatonine_Orders"               (195 / 350 DH · optional MO via MEL_PRODUCT_ID + CAPI + Telegram)
+ *   - 'bundle'                 -> "Pack_Collagene_Melatonine_Orders" (279 / 500 DH · optional MO via BUNDLE_PRODUCT_ID + CAPI + Telegram)
+ *   - 'sleep_vitc_pack'        -> "Pack_Sleep_VitC_Orders"          (239 / 429 DH · optional MO via SLEEP_VITC_PRODUCT_ID + CAPI + Telegram)
+ *   - 'bathroom'               -> "Bathroom_Orders"                 (178/198/249/399 DH · COD Solutions + CAPI + Telegram)
+ *   - ANY other `product` key  -> "Other_Orders"                    (client pack_name & price · CAPI + Telegram · zero lost orders!)
+ *
+ * Zero-Loss Architecture:
+ *   1. Sheet-first guaranteed backup (LockService protected) BEFORE any external API call.
+ *   2. Moroccan phone validation (05/06/07/+212), uniform honeypot (`hp` / `alb_hp_url` / `website_url`)
+ *      SPAM? logging, and per-phone (6h) + hourly rate-limit LIMITE logging.
+ *   3. Meta Conversions API (Pixel 4547426528828820):
+ *      - New order (doPost)             -> LEAD only (deduped via shared event_id).
+ *      - Status set to Confirmé / Livré -> PURCHASE once per row (handleStatusEdit).
+ *   4. Unified Telegram alerts (`notifyTelegram_`):
+ *      - Uses `sendTelegramMsgAlbaraka_` if TelegramNotify.js is present, with automatic fallback
+ *        to Script Properties `TG_BOT_TOKEN` + `TG_CHAT_ID`.
+ *      - Delivery status is logged to the Sheet (`TG_Status` / `tg_status`) and console — never silent.
+ *   5. 1-click Health Check: GET `<WEB_APP_URL>?action=health` (returns boolean config status, zero secrets).
  */
 
+var BACKEND_VERSION = '2.0.0';
+
+// =====================================================================================
+// 1. GLOBAL CONFIGURATION
+// =====================================================================================
 var API = 'https://api.codmarqueonline.ma/api/merchant-api';
 var PRODUCT_ID = '2d07949a-cfb2-4710-91c4-1f41ddd29e5c'; // كولاجين بحري Collagène Marin 25 gommes
-var PRICES = { 1: 195, 2: 350 };                            // server-authoritative pricing
+var PRICES = { 1: 195, 2: 350 };                        // server-authoritative pricing (Collagène)
 var SHEET_NAME = 'Commandes Collagène';
 // CAPI_Status (column 12) = last Meta answer for the row. On rows made by the OLD script it starts
 // with "OK": that old script already sent a Purchase at order time, so those rows never send another.
 var HEAD = ['Date', 'Réf', 'Nom', 'Téléphone', 'Ville', 'Adresse', 'Boîtes', 'Total DH', 'Source', 'Marque Online', 'Détail', 'CAPI_Status'];
 // Tracking columns, added after the last used column when missing (existing columns never move).
-var TRACK_COLS = ['external_reference', 'statut', 'fbp', 'fbc', 'user_agent', 'event_source_url', 'lead_sent', 'purchase_sent', 'purchase_sent_at'];
-// Statuts that send the row's ONE Purchase: Confirmé first; Livré only as a fallback, since
-// purchase_sent is already TRUE once Confirmé got HTTP 200. Same event_id either way.
+var TRACK_COLS = ['external_reference', 'statut', 'fbp', 'fbc', 'user_agent', 'event_source_url', 'lead_sent', 'purchase_sent', 'purchase_sent_at', 'tg_status'];
+
+// Melatonine Gummies configuration
+var MEL_SHEET_NAME = 'Melatonine_Orders';
+var MEL_PRICES = { 1: 195, 2: 350 };
+var MEL_HEAD = [
+  'Timestamp', 'Full Name', 'Phone', 'City', 'Offer/Pack', 'Price', 'Status', 'Source/Notes',
+  'Address', 'Ref', 'CAPI_Status', 'external_reference', 'fbp', 'fbc', 'user_agent',
+  'event_source_url', 'lead_sent', 'purchase_sent', 'purchase_sent_at', 'TG_Status'
+];
+var MEL_DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/al-baraka-cosmetique/melatonine/';
+
+// Duo Packs configuration
+var PACK_GUMMIES_SHEET = 'Pack_Collagene_Melatonine_Orders';
+var PACK_SLEEP_VITC_SHEET = 'Pack_Sleep_VitC_Orders';
+var PACK_CONFIGS = {
+  bundle: {
+    sheetName: PACK_GUMMIES_SHEET,
+    prices: { 1: 279, 2: 500 },
+    refPrefix: 'ALB-PACK-',
+    contentId: 'pack-collagene-melatonine',
+    contentName: 'Pack Beauté & Sommeil (Collagène + Mélatonine Gummies)',
+    label1: '1 Pack (كولاجين + ميلاتونين غوميز)',
+    label2: '2 Packs (2 كولاجين + 2 ميلاتونين غوميز)',
+    tgTitle: '✨ NOUVELLE COMMANDE PACK COLLAGÈNE + MÉLATONINE',
+    moProp: 'BUNDLE_PRODUCT_ID',
+    defaultUrl: 'https://wassimcreator.github.io/al-baraka-cosmetique/pack/'
+  },
+  sleep_vitc_pack: {
+    sheetName: PACK_SLEEP_VITC_SHEET,
+    prices: { 1: 239, 2: 429 },
+    refPrefix: 'ALB-SLV-',
+    contentId: 'pack-sleep-melatonine-vitc',
+    contentName: 'Pack Sommeil & Énergie (Sleep Melatonin 10mg + Vitamine C)',
+    label1: '1 Pack (Sleep Melatonin + Vitamine C)',
+    label2: '2 Packs (2 Sleep Melatonin + 2 Vitamine C)',
+    tgTitle: '🌙 NOUVELLE COMMANDE PACK SLEEP MELATONIN + VIT C',
+    moProp: 'SLEEP_VITC_PRODUCT_ID',
+    defaultUrl: 'https://wassimcreator.github.io/al-baraka-cosmetique/pack-sleep-vitc/'
+  }
+};
+
+// Future-proof generic fallback sheet
+var OTHER_SHEET_NAME = 'Other_Orders';
+var OTHER_HEAD = [
+  'Timestamp', 'Full Name', 'Phone', 'City', 'Offer/Pack', 'Price', 'Status', 'Source/Notes',
+  'Address', 'Ref', 'CAPI_Status', 'external_reference', 'fbp', 'fbc', 'user_agent',
+  'event_source_url', 'lead_sent', 'purchase_sent', 'purchase_sent_at', 'TG_Status', 'Product'
+];
+
+// Bathroom UV Bundle (AL BARAKA ELECTRO · COD Solutions)
+var COD_SOLUTIONS_URL = 'https://apis.codsolutions.ma/api/v1/seller-api/orders';
+var SKU_TOILET = '67600A8445DAE';
+var SKU_TOOTHBRUSH = '676C9D93CA278';
+var BATH_SHEET_NAME = 'Bathroom_Orders';
+var BATH_DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/al-baraka-cosmetique/bathroom/';
+var BATH_HEAD = [
+  'Timestamp', 'Full Name', 'Phone', 'City', 'Offer/Pack', 'Price', 'Status', 'Source/Notes',
+  'Address', 'Ref', 'CAPI_Status', 'external_reference', 'fbp', 'fbc', 'user_agent',
+  'event_source_url', 'lead_sent', 'purchase_sent', 'purchase_sent_at', 'COD_Solutions_Status', 'TG_Status'
+];
+var BATH_PACKS = {
+  pack_1: { name: 'معقم وعاء المرحاض الذكي (بوحدو)', total: 178, qty: 1 },
+  pack_2: { name: 'معقم فرش الأسنان وموزع المعجون (بوحدو)', total: 198, qty: 1 },
+  pack_3: { name: 'الباقة الكاملة للتعقيم الذكي (2 في 1: معقم الفرش + معقم المرحاض)', total: 249, qty: 2 },
+  pack_4: { name: 'باقة العائلة (لـ 2 حمامات: 2 معقم فرش + 2 معقم مرحاض)', total: 399, qty: 4 }
+};
+
+// Statuses, Rate Limits & Meta CAPI
 var PURCHASE_STATUTS = ['confirmé', 'confirme', 'livré', 'livre'];
 var CAPI_EVENTS = ['Lead', 'Purchase'];
 var STATUTS = ['Nouveau', 'Confirmé', 'Expédié', 'Livré', 'Retour', 'Annulé'];
@@ -124,52 +200,185 @@ var AR_CITIES = {
   'سيدي يحيى الغرب': 'SIDI YAHYA EL GHARB', 'سيدي يحيي الغرب': 'SIDI YAHYA EL GHARB'
 };
 
+// =====================================================================================
+// 2. HTTP ENTRY POINTS (doGet & doPost)
+// =====================================================================================
 function doGet(e) {
-  if (e && e.parameter && e.parameter.action === 'cities') {
+  var action = (e && e.parameter && String(e.parameter.action || '').toLowerCase()) || '';
+  if (action === 'cities') {
     return out({ ok: true, cities: cities_().map(function (c) { return c.name; }) });
   }
-  return out({ ok: true });
+  if (action === 'health') {
+    return out(getHealthStatus_());
+  }
+  return out({ ok: true, version: BACKEND_VERSION });
 }
 
 function doPost(e) {
   var o;
-  try { o = JSON.parse((e && e.postData && e.postData.contents) || '{}'); } catch (_) { return out({ ok: false, error: 'bad json' }); }
-  var nom = clean_(o.nom, 80);
-  var phone = normPhone_(o.tel);
-  var ville = clean_(o.ville, 60);
-  var adresse = clean_(o.adresse, 200);
+  try {
+    o = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+  } catch (_) {
+    return out({ ok: false, error: 'bad json' });
+  }
+  var prod = String(o.product || '').trim().toLowerCase();
+
+  // Explicit routing for all known products
+  if (!prod || prod === 'collagene') {
+    return handleCollagenePost_(o);
+  }
+  if (prod === 'melatonine') {
+    return handleMelatoninePost_(o);
+  }
+  if (prod === 'bundle' || prod === 'sleep_vitc_pack') {
+    return handlePackPost_(o, prod);
+  }
+  if (prod === 'bathroom') {
+    return handleBathroomPost_(o);
+  }
+
+  // Future-proof generic fallback: NEVER drop or misroute unknown future products to Collagène
+  return handleGenericPost_(o, prod);
+}
+
+function getHealthStatus_() {
+  var props = PropertiesService.getScriptProperties();
+  var hasMoKey = !!String(props.getProperty('MO_API_KEY') || '').trim();
+  var hasMetaToken = !!String(props.getProperty('META_CAPI_TOKEN') || '').trim();
+  var hasMetaTest = !!String(props.getProperty('META_TEST_EVENT_CODE') || '').trim();
+  var hasCodSolutionsKey = !!String(props.getProperty('COD_SOLUTIONS_API_KEY') || '').trim();
+  var hasTgFn = (typeof sendTelegramMsgAlbaraka_ === 'function');
+  var hasTgProps = !!(
+    String(props.getProperty('TG_BOT_TOKEN') || props.getProperty('TELEGRAM_BOT_TOKEN') || '').trim() &&
+    String(props.getProperty('TG_CHAT_ID') || props.getProperty('TELEGRAM_CHAT_ID') || '').trim()
+  );
+  var hasTelegram = hasTgFn || hasTgProps;
+  var tgMode = hasTgFn ? (hasTgProps ? 'TelegramNotify.js+script_properties' : 'TelegramNotify.js')
+    : (hasTgProps ? 'script_properties' : 'not_configured');
+
+  return {
+    ok: true,
+    service: 'al-baraka-cod-backend',
+    version: BACKEND_VERSION,
+    timestamp: new Date().toISOString(),
+    hasMoKey: hasMoKey,
+    hasMetaToken: hasMetaToken,
+    metaTestMode: hasMetaTest,
+    hasTelegram: hasTelegram,
+    telegramMode: tgMode,
+    hasCodSolutionsKey: hasCodSolutionsKey,
+    optionalProductIds: {
+      melatonine: !!String(props.getProperty('MEL_PRODUCT_ID') || '').trim(),
+      bundle: !!String(props.getProperty('BUNDLE_PRODUCT_ID') || '').trim(),
+      sleep_vitc_pack: !!String(props.getProperty('SLEEP_VITC_PRODUCT_ID') || '').trim()
+    },
+    supportedProducts: [
+      'collagene',
+      'melatonine',
+      'bundle',
+      'sleep_vitc_pack',
+      'bathroom',
+      '* (Other_Orders generic fallback)'
+    ]
+  };
+}
+
+// =====================================================================================
+// 3. UNIFIED TELEGRAM NOTIFICATION HELPER (Never silent on failure)
+// =====================================================================================
+function notifyTelegram_(msg) {
+  var fnErr = '';
+  // 1) Try companion TelegramNotify.js helper if present
+  if (typeof sendTelegramMsgAlbaraka_ === 'function') {
+    try {
+      sendTelegramMsgAlbaraka_(msg);
+      return { ok: true, via: 'TelegramNotify.js', status: 'OK (TelegramNotify)' };
+    } catch (e) {
+      fnErr = String(e || 'error').slice(0, 120);
+      console.warn('sendTelegramMsgAlbaraka_ failed, falling back to Script Properties: ' + fnErr);
+    }
+  }
+
+  // 2) Direct Bot API via Script Properties (TG_BOT_TOKEN + TG_CHAT_ID)
+  var p = PropertiesService.getScriptProperties();
+  var token = (p.getProperty('TG_BOT_TOKEN') || p.getProperty('TELEGRAM_BOT_TOKEN') || '').trim();
+  var chatId = (p.getProperty('TG_CHAT_ID') || p.getProperty('TELEGRAM_CHAT_ID') || '').trim();
+  if (!token || !chatId) {
+    var skipMsg = fnErr
+      ? 'ERR TelegramNotify (' + fnErr + ') & no TG_BOT_TOKEN/TG_CHAT_ID'
+      : 'SKIP (no TG_BOT_TOKEN/TG_CHAT_ID)';
+    console.warn('Telegram not sent: ' + skipMsg);
+    return { ok: false, via: 'none', status: skipMsg };
+  }
+
+  try {
+    var res = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method: 'post',
+      contentType: 'application/json',
+      muteHttpExceptions: true,
+      payload: JSON.stringify({ chat_id: chatId, text: msg })
+    });
+    var code = res.getResponseCode();
+    var body = res.getContentText();
+    var parsedOk = false;
+    try { parsedOk = JSON.parse(body).ok === true; } catch (_) {}
+    if (code >= 200 && code < 300 && parsedOk) {
+      return { ok: true, via: 'bot_api', status: 'OK' };
+    }
+    var errText = 'ERR ' + code + ': ' + String(body || '').slice(0, 140);
+    console.error('Telegram API error: ' + errText);
+    return { ok: false, via: 'bot_api', status: errText };
+  } catch (netErr) {
+    var netMsg = 'ERR NET: ' + String(netErr || '').slice(0, 140);
+    console.error('Telegram network error: ' + netMsg);
+    return { ok: false, via: 'bot_api', status: netMsg };
+  }
+}
+
+function isHoneypot_(o) {
+  return !!(clean_(o.hp, 50) || clean_(o.alb_hp_url, 50) || clean_(o.website_url, 50));
+}
+
+// =====================================================================================
+// 4. COLLAGÈNE MARIN ORDER HANDLER -> "Commandes Collagène"
+// =====================================================================================
+function handleCollagenePost_(o) {
+  var nom = clean_(o.nom || o.full_name, 80);
+  var phone = normPhone_(o.tel || o.phone);
+  var ville = clean_(o.ville || o.city, 60);
+  var adresse = clean_(o.adresse || o.address, 200);
   var src = clean_(o.src, 120);
   var q = o.q == 2 ? 2 : 1;
   var total = PRICES[q];
-  var ref = 'ALB-' + String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
-  // Browser Lead's event_id: the server Lead must use the SAME one so Meta counts one Lead.
+  var rawId = String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
+  var ref = 'ALB-' + (rawId || ('auto_' + Date.now().toString(36)));
   var eventId = clean_(o.event_id, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
   var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
-  var userAgent = clean_(o.user_agent || o.client_user_agent, 500); // client_user_agent = pages still cached
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
   var sourceUrl = clean_(o.event_source_url, 500) || DEFAULT_SOURCE_URL;
 
-  // Honeypot triggered: log to Sheet as SPAM? (never silently lose a real autofilled order), skip Marque Online & CAPI
-  if (o.hp) {
+  // Honeypot triggered: log to Sheet as SPAM? (never silently lose a real autofilled order), skip MO, CAPI & Telegram
+  if (isHoneypot_(o)) {
     try {
       var hpLock = LockService.getScriptLock();
       if (hpLock.tryLock(10000)) {
         try {
-          sheet_().appendRow([new Date(), ref || 'ALB-hp', nom, "'" + phone.local, ville, adresse, q, total, src, 'SPAM?', 'Honeypot rempli (à vérifier)', 'SKIP (honeypot)']);
+          sheet_().appendRow([new Date(), ref || 'ALB-hp', safe_(nom), "'" + phone.local, safe_(ville), safe_(adresse), q, total, safe_(src), 'SPAM?', 'Honeypot rempli (à vérifier)', 'SKIP (honeypot)']);
         } finally { hpLock.releaseLock(); }
       }
     } catch (_) {}
     return out({ ok: true });
   }
 
-  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3 || ref.length < 8) {
+  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
     return out({ ok: false, error: 'missing fields' });
   }
 
   var cache = CacheService.getScriptCache();
-  var done = cache.get('ref:' + ref); // same click sent twice
+  var done = cache.get('ref:' + ref);
   if (done) return out({ ok: true, order: done, dedup: true });
 
-  // Rate limits: per normalized phone (6h) + global hourly safety cap (log to Sheet as LIMITE so no order is lost)
+  // Rate limits: per normalized phone (6h) + global hourly safety cap (log as LIMITE so no order is lost)
   var phoneKey = 'tel:' + phone.e164;
   var hourKey = 'hr:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
   var nPhone = +(cache.get(phoneKey) || 0);
@@ -180,7 +389,7 @@ function doPost(e) {
       var limLock = LockService.getScriptLock();
       if (limLock.tryLock(10000)) {
         try {
-          sheet_().appendRow([new Date(), ref, nom, "'" + phone.local, ville, adresse, q, total, src, 'LIMITE', limitErr, 'SKIP (limite)']);
+          sheet_().appendRow([new Date(), ref, safe_(nom), "'" + phone.local, safe_(ville), safe_(adresse), q, total, safe_(src), 'LIMITE', limitErr, 'SKIP (limite)']);
         } finally { limLock.releaseLock(); }
       }
     } catch (_) {}
@@ -194,93 +403,819 @@ function doPost(e) {
   try { city = findCity_(ville); } catch (_) { city = null; }
   var displayCity = city ? city.name : ville;
 
-  // 1) GUARANTEED BACKUP FIRST: write the row to Google Sheet BEFORE calling Marque Online
+  // 1) GUARANTEED BACKUP FIRST: write the row to Google Sheet BEFORE any external call
   var rowIndex = 0;
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
   try {
     var sh = sheet_();
-    sh.appendRow([new Date(), ref, nom, "'" + phone.local, displayCity, adresse, q, total, src, 'EN COURS', '', '']);
+    sh.appendRow([new Date(), ref, safe_(nom), "'" + phone.local, safe_(displayCity), safe_(adresse), q, total, safe_(src), 'EN COURS', '', '']);
     rowIndex = sh.getLastRow();
-    // Tracking data kept on the row, for the Purchase sent later on delivery (same person, same click).
-    // A failure here must never cost the order: the row above is already saved.
     try {
       var c = trackCols_(sh);
       sh.getRange(rowIndex, c.statut).setDataValidation(statutRule_()).setValue('Nouveau');
       setCells_(sh, rowIndex, c, {
         external_reference: ref, fbp: safe_(fbp), fbc: safe_(fbc), user_agent: safe_(userAgent),
-        event_source_url: safe_(sourceUrl), lead_sent: false, purchase_sent: false
+        event_source_url: safe_(sourceUrl), lead_sent: false, purchase_sent: false, tg_status: 'PENDING'
       });
-    } catch (trackErr) { console.warn('tracking columns: ' + trackErr); }
+    } catch (trackErr) { console.warn('collagene tracking columns: ' + trackErr); }
   } finally {
     lock.releaseLock();
   }
 
   // 2) Send order to COD Marque Online (wrapped in try/catch so a timeout/network error never loses the row)
   var status = '', detail = '', orderNumber = '';
-  try {
-    var res = UrlFetchApp.fetch(API + '/orders', {
-      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-      headers: { Authorization: 'Bearer ' + key_() },
-      payload: JSON.stringify({
-        externalReference: ref, fullName: nom, phoneNumber: phone.local, city: displayCity || ville,
-        address: adresse, customerAmount: total, requiresConfirmation: true,
-        note: (q === 2 ? 'Offre 2 boîtes = 350 DH' : '1 boîte = 195 DH') + (src ? ' · ' + src : ''),
-        items: [{ productId: PRODUCT_ID, quantity: q }]
-      })
-    });
-    var code = res.getResponseCode(), body = res.getContentText();
-    if (code >= 200 && code < 300) {
-      try { orderNumber = JSON.parse(body).orderNumber || 'OK'; } catch (_) { orderNumber = 'OK'; }
-      status = 'ENVOYÉE';
-      detail = orderNumber;
-    } else {
-      status = 'ERREUR ' + code;
-      detail = String(body || '').slice(0, 400);
+  if (key_()) {
+    try {
+      var res = UrlFetchApp.fetch(API + '/orders', {
+        method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + key_() },
+        payload: JSON.stringify({
+          externalReference: ref, fullName: nom, phoneNumber: phone.local, city: displayCity || ville,
+          address: adresse, customerAmount: total, requiresConfirmation: true,
+          note: (q === 2 ? 'Offre 2 boîtes = 350 DH' : '1 boîte = 195 DH') + (src ? ' · ' + src : ''),
+          items: [{ productId: PRODUCT_ID, quantity: q }]
+        })
+      });
+      var code = res.getResponseCode(), body = res.getContentText();
+      if (code >= 200 && code < 300) {
+        try { orderNumber = JSON.parse(body).orderNumber || 'OK'; } catch (_) { orderNumber = 'OK'; }
+        status = 'ENVOYÉE';
+        detail = orderNumber;
+      } else {
+        status = 'ERREUR ' + code;
+        detail = String(body || '').slice(0, 400);
+      }
+    } catch (err) {
+      status = 'ERREUR RÉSEAU';
+      detail = String(err || '').slice(0, 400);
     }
-  } catch (err) {
-    status = 'ERREUR RÉSEAU';
-    detail = String(err || '').slice(0, 400);
+  } else {
+    status = 'SHEET ONLY';
+    detail = 'MO_API_KEY manquante';
   }
 
-  // 3) Server-side LEAD to Meta (never Purchase here), same event_id as the browser Lead.
+  // 3) Server-side LEAD to Meta CAPI (same event_id as browser Lead)
   var lead = sendCapi_('Lead', {
     eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164, city: displayCity, q: q, total: total,
-    fbp: fbp, fbc: fbc, userAgent: userAgent, sourceUrl: sourceUrl
+    fbp: fbp, fbc: fbc, userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: 'collagene-25',
+    contentName: 'Collagène marin · 25 gommes'
   });
 
-  // 4) Update the exact Sheet row with Marque Online + CAPI results
+  // 4) Instant Telegram alert (unified helper; status logged to Sheet)
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgColMsg =
+      '💗 NOUVELLE COMMANDE COLLAGÈNE MARIN\n\n' +
+      '👤 Nom: ' + nom + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + (displayCity || ville) + (adresse ? ' (' + adresse + ')' : '') + '\n' +
+      '📦 Offre: ' + (q === 2 ? '2 Boîtes Collagène' : '1 Boîte Collagène') + ' — 💰 ' + total + ' DH\n' +
+      '🚚 Marque Online: ' + (status || 'N/A') + (orderNumber ? ' (' + orderNumber + ')' : '') + '\n' +
+      '📲 Source: ' + (src || 'Direct') + '\n' +
+      '🔖 Réf: ' + ref;
+    tg = notifyTelegram_(tgColMsg);
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('collagene telegram: ' + tgErr);
+  }
+
+  // 5) Update the exact Sheet row with Marque Online + CAPI + Telegram status
   if (rowIndex > 1) {
     var lock2 = LockService.getScriptLock();
     try {
       if (!lock2.tryLock(20000)) throw new Error('lock2 busy');
       var sh2 = sheet_();
-      if (String(sh2.getRange(rowIndex, 2).getValue()) !== ref) rowIndex = findRow_(sh2, ref); // the sheet was sorted
+      if (String(sh2.getRange(rowIndex, 2).getValue()) !== ref) rowIndex = findRow_(sh2, ref);
       if (rowIndex > 1) {
         sh2.getRange(rowIndex, 10, 1, 3).setValues([[status, detail, 'Lead ' + lead.text]]);
-        setCells_(sh2, rowIndex, trackCols_(sh2), { lead_sent: lead.ok }); // TRUE only on HTTP 200
+        setCells_(sh2, rowIndex, trackCols_(sh2), { lead_sent: lead.ok, tg_status: tg.status });
       }
     } catch (rowErr) {
-      console.warn('row update: ' + rowErr);
+      console.warn('collagene row update: ' + rowErr);
     } finally {
       try { lock2.releaseLock(); } catch (_) {}
     }
   }
 
   cache.put('ref:' + ref, orderNumber || status, 21600);
-  // The order is safely in the sheet either way, so the client gets confirmation.
-  return out({ ok: true, order: orderNumber, sent: status === 'ENVOYÉE', capi: lead.ok });
+  return out({ ok: true, order: orderNumber || ref, sheet: SHEET_NAME, sent: status === 'ENVOYÉE', capi: lead.ok, telegram: tg.ok });
 }
 
 // =====================================================================================
-// Meta Conversions API
-// Test mode: put META_TEST_EVENT_CODE (e.g. TEST12345, from Events Manager > Test events) in the
-// Script properties; every event then shows in "Test events". Delete the property to go live.
+// 5. MÉLATONINE GUMMIES ORDER HANDLER -> "Melatonine_Orders"
 // =====================================================================================
+function handleMelatoninePost_(o) {
+  var nom = clean_(o.nom || o.full_name, 80);
+  var phone = normPhone_(o.tel || o.phone);
+  var ville = clean_(o.ville || o.city, 60);
+  var adresse = clean_(o.adresse || o.address, 200);
+  var src = clean_(o.src, 120);
+  var q = o.q == 2 ? 2 : 1;
+  var total = MEL_PRICES[q];
+  var offerLabel = q === 2 ? '2 Boîtes · Mélatonine Gummies' : '1 Boîte · Mélatonine Gummies';
+  var rawId = String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
+  var ref = 'ALB-MEL-' + (rawId || ('auto_' + Date.now().toString(36)));
+  var eventId = clean_(o.event_id, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
+  var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
+  var sourceUrl = clean_(o.event_source_url, 500) || MEL_DEFAULT_SOURCE_URL;
+  var notesParts = [];
+  if (src) notesParts.push('UTM: ' + src);
+  if (adresse) notesParts.push('Adresse: ' + adresse);
+  var sourceNotes = notesParts.join(' | ') || 'Direct';
 
-// Sends one Lead or Purchase (same payload builder for both).
-// Returns { ok: true only on HTTP 200, text: what to show in the sheet }.
-// Never throws: a Meta problem must never cost an order.
+  // Honeypot triggered
+  if (isHoneypot_(o)) {
+    try {
+      var hpLock = LockService.getScriptLock();
+      if (hpLock.tryLock(10000)) {
+        try {
+          melSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total, 'SPAM?',
+            'Honeypot rempli (à vérifier) | ' + sourceNotes, safe_(adresse), ref || 'ALB-MEL-hp',
+            'SKIP (honeypot)', ref || 'ALB-MEL-hp', '', '', '', safe_(sourceUrl), false, false, '', 'SKIP (honeypot)'
+          ]);
+        } finally { hpLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: true });
+  }
+
+  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
+    return out({ ok: false, error: 'missing fields' });
+  }
+
+  var cache = CacheService.getScriptCache();
+  var done = cache.get('ref:' + ref);
+  if (done) return out({ ok: true, order: done, dedup: true });
+
+  // Rate limits
+  var phoneKey = 'tel:mel:' + phone.e164;
+  var hourKey = 'hr:mel:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
+  var nPhone = +(cache.get(phoneKey) || 0);
+  var nHour = +(cache.get(hourKey) || 0);
+  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
+    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
+    try {
+      var limLock = LockService.getScriptLock();
+      if (limLock.tryLock(10000)) {
+        try {
+          melSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total, 'LIMITE',
+            limitErr + ' | ' + sourceNotes, safe_(adresse), ref, 'SKIP (limite)',
+            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)'
+          ]);
+        } finally { limLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: false, error: limitErr });
+  }
+  cache.put(phoneKey, String(nPhone + 1), 21600);
+  cache.put(hourKey, String(nHour + 1), 3600);
+
+  var city = null;
+  try { city = findCity_(ville); } catch (_) { city = null; }
+  var displayCity = city ? city.name : ville;
+
+  // 1) GUARANTEED BACKUP FIRST: write row to "Melatonine_Orders" BEFORE any external call
+  var rowIndex = 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  try {
+    var sh = melSheet_();
+    sh.appendRow([
+      new Date(), safe_(nom), "'" + phone.local, safe_(displayCity), offerLabel, total,
+      'Nouveau', safe_(sourceNotes), safe_(adresse), ref, '',
+      ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'PENDING'
+    ]);
+    rowIndex = sh.getLastRow();
+    try { sh.getRange(rowIndex, 7).setDataValidation(statutRule_()); } catch (valErr) { console.warn('mel validation: ' + valErr); }
+  } finally {
+    lock.releaseLock();
+  }
+
+  // 2) Optional COD Marque Online submission (when MEL_PRODUCT_ID is configured)
+  var moOrderNumber = '', moNote = '';
+  var melProductId = (PropertiesService.getScriptProperties().getProperty('MEL_PRODUCT_ID') || '').trim();
+  if (melProductId && key_()) {
+    try {
+      var res = UrlFetchApp.fetch(API + '/orders', {
+        method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + key_() },
+        payload: JSON.stringify({
+          externalReference: ref, fullName: nom, phoneNumber: phone.local, city: displayCity || ville,
+          address: adresse, customerAmount: total, requiresConfirmation: true,
+          note: (q === 2 ? 'Offre 2 boîtes = 350 DH' : '1 boîte = 195 DH') + (src ? ' · ' + src : ''),
+          items: [{ productId: melProductId, quantity: q }]
+        })
+      });
+      var code = res.getResponseCode(), body = res.getContentText();
+      if (code >= 200 && code < 300) {
+        try { moOrderNumber = JSON.parse(body).orderNumber || 'OK'; } catch (_) { moOrderNumber = 'OK'; }
+        moNote = 'MO: ' + moOrderNumber;
+      } else {
+        moNote = 'MO ERR ' + code;
+      }
+    } catch (moErr) {
+      moNote = 'MO ERR RÉSEAU';
+    }
+  }
+
+  // 3) Server-side LEAD to Meta CAPI
+  var lead = sendCapi_('Lead', {
+    eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164, city: displayCity, q: q, total: total,
+    fbp: fbp, fbc: fbc, userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: 'melatonine-gummies',
+    contentName: 'Mélatonine Gummies · Sommeil & Récupération'
+  });
+
+  // 4) Instant Telegram alert via unified notifyTelegram_
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgMsg =
+      '🌙 NOUVELLE COMMANDE MÉLATONINE GUMMIES\n\n' +
+      '👤 Nom: ' + nom + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + displayCity + ' (' + adresse + ')\n' +
+      '📦 Offre: ' + offerLabel + ' — 💰 ' + total + ' DH\n' +
+      '🔖 Réf: ' + ref + '\n' +
+      '📲 Source: ' + (src || 'Direct') +
+      (moNote ? '\n🚚 ' + moNote : '');
+    tg = notifyTelegram_(tgMsg);
+    if (tg.ok && rowIndex > 1) {
+      PropertiesService.getScriptProperties().setProperty('LAST_TG_ROW_MEL', String(rowIndex));
+    }
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('mel telegram: ' + tgErr);
+  }
+
+  // 5) Update exact row with CAPI + optional MO + Telegram status
+  if (rowIndex > 1) {
+    var lock2 = LockService.getScriptLock();
+    try {
+      if (!lock2.tryLock(20000)) throw new Error('lock2 busy');
+      var sh2 = melSheet_();
+      if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
+      if (rowIndex > 1) {
+        if (moNote) sh2.getRange(rowIndex, 8).setValue(safe_(moNote + ' | ' + sourceNotes));
+        sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+        sh2.getRange(rowIndex, 17).setValue(lead.ok);
+        sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+      }
+    } catch (rowErr) {
+      console.warn('mel row update: ' + rowErr);
+    } finally {
+      try { lock2.releaseLock(); } catch (_) {}
+    }
+  }
+
+  cache.put('ref:' + ref, moOrderNumber || 'OK', 21600);
+  return out({ ok: true, order: moOrderNumber || ref, sheet: MEL_SHEET_NAME, capi: lead.ok, telegram: tg.ok });
+}
+
+// =====================================================================================
+// 6. DUO PACKS ORDER HANDLER ('bundle' & 'sleep_vitc_pack')
+// =====================================================================================
+function handlePackPost_(o, prodKey) {
+  var cfg = PACK_CONFIGS[prodKey] || PACK_CONFIGS.bundle;
+  var nom = clean_(o.nom || o.full_name, 80);
+  var phone = normPhone_(o.tel || o.phone);
+  var ville = clean_(o.ville || o.city, 60);
+  var adresse = clean_(o.adresse || o.address, 200);
+  var src = clean_(o.src, 120);
+  var q = o.q == 2 ? 2 : 1;
+  var total = cfg.prices[q];
+  var offerLabel = q === 2 ? cfg.label2 : cfg.label1;
+  var rawId = String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
+  var ref = cfg.refPrefix + (rawId || ('auto_' + Date.now().toString(36)));
+  var eventId = clean_(o.event_id, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
+  var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
+  var sourceUrl = clean_(o.event_source_url, 500) || cfg.defaultUrl;
+  var sourceNotes = src || 'Direct';
+
+  if (isHoneypot_(o)) {
+    try {
+      var hpLock = LockService.getScriptLock();
+      if (hpLock.tryLock(10000)) {
+        try {
+          packSheet_(cfg.sheetName).appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total,
+            'SPAM?', 'Honeypot rempli (à vérifier) | ' + sourceNotes, safe_(adresse), ref || (cfg.refPrefix + 'hp'),
+            'SKIP (honeypot)', ref, '', '', '', safe_(sourceUrl), false, false, '', 'SKIP (honeypot)'
+          ]);
+        } finally { hpLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: true });
+  }
+
+  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
+    return out({ ok: false, error: 'missing fields' });
+  }
+
+  var cache = CacheService.getScriptCache();
+  var done = cache.get('ref:' + ref);
+  if (done) return out({ ok: true, order: done, dedup: true });
+
+  var phoneKey = 'tel:' + prodKey + ':' + phone.e164;
+  var hourKey = 'hr:' + prodKey + ':' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
+  var nPhone = +(cache.get(phoneKey) || 0);
+  var nHour = +(cache.get(hourKey) || 0);
+  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
+    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
+    try {
+      var limLock = LockService.getScriptLock();
+      if (limLock.tryLock(10000)) {
+        try {
+          packSheet_(cfg.sheetName).appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total,
+            'LIMITE', limitErr + ' | ' + sourceNotes, safe_(adresse), ref, 'SKIP (limite)',
+            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)'
+          ]);
+        } finally { limLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: false, error: limitErr });
+  }
+  cache.put(phoneKey, String(nPhone + 1), 21600);
+  cache.put(hourKey, String(nHour + 1), 3600);
+
+  var city = null;
+  try { city = findCity_(ville); } catch (_) { city = null; }
+  var displayCity = city ? city.name : ville;
+
+  // 1) Sheet-first guaranteed backup
+  var rowIndex = 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  try {
+    var sh = packSheet_(cfg.sheetName);
+    sh.appendRow([
+      new Date(), safe_(nom), "'" + phone.local, safe_(displayCity), offerLabel, total,
+      'Nouveau', safe_(sourceNotes), safe_(adresse), ref, '',
+      ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'PENDING'
+    ]);
+    rowIndex = sh.getLastRow();
+    try { sh.getRange(rowIndex, 7).setDataValidation(statutRule_()); } catch (_) {}
+  } finally {
+    lock.releaseLock();
+  }
+
+  // 2) Optional COD Marque Online forwarding (runs automatically once Script Property is set)
+  var moStatus = 'SHEET ONLY', moOrderNumber = '';
+  var moProdId = (PropertiesService.getScriptProperties().getProperty(cfg.moProp) || '').trim();
+  if (moProdId && key_()) {
+    try {
+      var res = UrlFetchApp.fetch(API + '/orders', {
+        method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+        headers: { Authorization: 'Bearer ' + key_() },
+        payload: JSON.stringify({
+          externalReference: ref, fullName: nom, phoneNumber: phone.local,
+          city: displayCity || ville, address: adresse, customerAmount: total,
+          requiresConfirmation: true,
+          note: offerLabel + ' = ' + total + ' DH' + (src ? ' · ' + src : ''),
+          items: [{ productId: moProdId, quantity: q }]
+        })
+      });
+      var code = res.getResponseCode(), body = res.getContentText();
+      if (code >= 200 && code < 300) {
+        try { moOrderNumber = JSON.parse(body).orderNumber || 'OK'; } catch (_) { moOrderNumber = 'OK'; }
+        moStatus = 'ENVOYÉE (' + moOrderNumber + ')';
+      } else {
+        moStatus = 'ERREUR ' + code;
+      }
+    } catch (err) {
+      moStatus = 'ERREUR RÉSEAU';
+    }
+  }
+
+  // 3) Server-side Meta CAPI Lead
+  var lead = sendCapi_('Lead', {
+    eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
+    city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
+    userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: cfg.contentId, contentName: cfg.contentName
+  });
+
+  // 4) Instant Telegram alert via unified notifyTelegram_
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgMsg =
+      cfg.tgTitle + '\n\n' +
+      '👤 Nom: ' + nom + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + (displayCity || ville) + (adresse ? ' (' + adresse + ')' : '') + '\n' +
+      '📦 Offre: ' + offerLabel + ' — 💰 ' + total + ' DH\n' +
+      '🚚 Marque Online: ' + moStatus + '\n' +
+      '📲 Source: ' + (src || 'Direct') + '\n' +
+      '🔖 Réf: ' + ref;
+    tg = notifyTelegram_(tgMsg);
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('pack telegram: ' + tgErr);
+  }
+
+  // 5) Update Sheet row with CAPI + MO + Telegram status
+  if (rowIndex > 1) {
+    var lock2 = LockService.getScriptLock();
+    try {
+      if (lock2.tryLock(20000)) {
+        var sh2 = packSheet_(cfg.sheetName);
+        if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
+        if (rowIndex > 1) {
+          if (moStatus !== 'SHEET ONLY') sh2.getRange(rowIndex, 8).setValue(safe_('MO: ' + moStatus + ' | ' + sourceNotes));
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+        }
+      }
+    } catch (rowErr) {
+      console.warn('pack row update: ' + rowErr);
+    } finally {
+      try { lock2.releaseLock(); } catch (_) {}
+    }
+  }
+
+  cache.put('ref:' + ref, moOrderNumber || ref, 21600);
+  return out({ ok: true, order: moOrderNumber || ref, sheet: cfg.sheetName, capi: lead.ok, telegram: tg.ok });
+}
+
+// =====================================================================================
+// 7. BATHROOM UV BUNDLE ORDER HANDLER -> "Bathroom_Orders" (COD Solutions)
+// =====================================================================================
+function getCodSolutionsConfig_() {
+  var props = PropertiesService.getScriptProperties();
+  return {
+    apiKey: (props.getProperty('COD_SOLUTIONS_API_KEY') || '').trim(),
+    skuToilet: (props.getProperty('SKU_TOILET') || SKU_TOILET || '').trim(),
+    skuToothbrush: (props.getProperty('SKU_TOOTHBRUSH') || SKU_TOOTHBRUSH || '').trim()
+  };
+}
+
+function toTitleCaseCity_(str) {
+  return String(str || '').toLowerCase().replace(/\b\w/g, function (ch) { return ch.toUpperCase(); });
+}
+
+function normalizeCityForCodSolutions_(rawCity) {
+  var cleaned = clean_(rawCity, 60);
+  if (!cleaned) return '';
+  var normAr = normAr_(cleaned);
+  var noAl = normAr.replace(/^ال/, '');
+  var mapped = AR_CITIES[normAr] || AR_CITIES[noAl] || '';
+  if (mapped) return toTitleCaseCity_(mapped);
+  return cleaned;
+}
+
+function sendToCodSolutions_(order) {
+  var cfg = getCodSolutionsConfig_();
+  if (!cfg.apiKey || !cfg.skuToilet || !cfg.skuToothbrush) {
+    return { ok: false, status: 0, skipped: true, body: 'COD_SOLUTIONS_API_KEY missing in Script Properties' };
+  }
+
+  var items = [];
+  switch (order.pack_id) {
+    case 'pack_1':
+      items = [{ product_sku: cfg.skuToilet, quantity: 1, total_price: Number(order.total_price) || 178 }];
+      break;
+    case 'pack_2':
+      items = [{ product_sku: cfg.skuToothbrush, quantity: 1, total_price: Number(order.total_price) || 198 }];
+      break;
+    case 'pack_3':
+      items = [
+        { product_sku: cfg.skuToothbrush, quantity: 1, total_price: 139 },
+        { product_sku: cfg.skuToilet, quantity: 1, total_price: 110 }
+      ];
+      break;
+    case 'pack_4':
+      items = [
+        { product_sku: cfg.skuToothbrush, quantity: 2, total_price: 219 },
+        { product_sku: cfg.skuToilet, quantity: 2, total_price: 180 }
+      ];
+      break;
+    default:
+      throw new Error('Unknown pack_id: ' + order.pack_id);
+  }
+
+  var frenchCity = normalizeCityForCodSolutions_(order.city);
+  var payload = {
+    recipient_name: String(order.full_name || '').trim().slice(0, 255),
+    recipient_phone: String(order.phone || '').trim().slice(0, 15),
+    recipient_address: String(order.address || frenchCity || '').trim(),
+    city_name: frenchCity.slice(0, 240),
+    seller_note: 'AL BARAKA ELECTRO - ' + (order.pack_name || order.pack_id),
+    items: items
+  };
+
+  var response = UrlFetchApp.fetch(COD_SOLUTIONS_URL, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'X-API-Key': cfg.apiKey, 'Accept': 'application/json' },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+
+  var code = response.getResponseCode();
+  var body = response.getContentText();
+  return { ok: code >= 200 && code < 300, status: code, body: body };
+}
+
+function handleBathroomPost_(o) {
+  var fullName = clean_(o.full_name || o.nom, 80);
+  var phone = normPhone_(o.phone || o.tel);
+  var rawCity = clean_(o.city || o.ville, 60);
+  var city = normalizeCityForCodSolutions_(rawCity);
+  var address = clean_(o.address || o.adresse, 200) || city;
+  var src = clean_(o.src, 120);
+  var packId = String(o.pack_id || 'pack_3').trim();
+  var packInfo = BATH_PACKS[packId] || BATH_PACKS.pack_3;
+  var total = packInfo.total;
+  var offerLabel = packInfo.name;
+
+  var rawId = String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
+  var ref = 'ALB-BATH-' + (rawId || ('auto_' + Date.now().toString(36)));
+  var eventId = clean_(o.event_id, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
+  var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
+  var sourceUrl = clean_(o.event_source_url, 500) || BATH_DEFAULT_SOURCE_URL;
+  var sourceNotes = [src ? ('UTM: ' + src) : '', 'Pack: ' + packId].filter(Boolean).join(' | ');
+
+  if (isHoneypot_(o)) {
+    try {
+      var hpLock = LockService.getScriptLock();
+      if (hpLock.tryLock(10000)) {
+        try {
+          bathSheet_().appendRow([
+            new Date(), safe_(fullName), "'" + phone.local, safe_(city), offerLabel, total, 'SPAM?',
+            'Honeypot | ' + sourceNotes, safe_(address), ref || 'ALB-BATH-hp', 'SKIP (honeypot)',
+            ref || 'ALB-BATH-hp', '', '', '', safe_(sourceUrl), false, false, '', 'SKIP', 'SKIP (honeypot)'
+          ]);
+        } finally { hpLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: true });
+  }
+
+  if (fullName.length < 2 || !phone.valid || city.length < 2) {
+    return out({ ok: false, error: 'missing fields' });
+  }
+
+  var cache = CacheService.getScriptCache();
+  var done = cache.get('ref:' + ref);
+  if (done) return out({ ok: true, order: done, dedup: true });
+
+  var phoneKey = 'tel:bath:' + phone.e164;
+  var hourKey = 'hr:bath:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
+  var nPhone = +(cache.get(phoneKey) || 0);
+  var nHour = +(cache.get(hourKey) || 0);
+  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
+    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
+    try {
+      var limLock = LockService.getScriptLock();
+      if (limLock.tryLock(10000)) {
+        try {
+          bathSheet_().appendRow([
+            new Date(), safe_(fullName), "'" + phone.local, safe_(city), offerLabel, total, 'LIMITE',
+            limitErr + ' | ' + sourceNotes, safe_(address), ref, 'SKIP (limite)',
+            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)', 'SKIP (limite)'
+          ]);
+        } finally { limLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: false, error: limitErr });
+  }
+  cache.put(phoneKey, String(nPhone + 1), 21600);
+  cache.put(hourKey, String(nHour + 1), 3600);
+
+  // 1) Sheet-first guaranteed backup
+  var rowIndex = 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  try {
+    var sh = bathSheet_();
+    sh.appendRow([
+      new Date(), safe_(fullName), "'" + phone.local, safe_(city), offerLabel, total,
+      'Nouveau', safe_(sourceNotes), safe_(address), ref, '',
+      ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'PENDING', 'PENDING'
+    ]);
+    rowIndex = sh.getLastRow();
+    try { sh.getRange(rowIndex, 7).setDataValidation(statutRule_()); } catch (_) {}
+  } finally {
+    lock.releaseLock();
+  }
+
+  // 2) Forward order to COD Solutions API
+  var csStatus = 'SKIP';
+  try {
+    var csRes = sendToCodSolutions_({
+      full_name: fullName, phone: phone.local, city: city, address: address,
+      pack_id: packId, pack_name: offerLabel, total_price: total
+    });
+    if (csRes.skipped) csStatus = 'NOT CONFIGURED (set COD_SOLUTIONS_API_KEY in Script Properties)';
+    else if (csRes.ok) csStatus = 'OK (' + csRes.status + ')';
+    else csStatus = 'ERR ' + csRes.status + ': ' + String(csRes.body || '').slice(0, 120);
+  } catch (csErr) {
+    csStatus = 'ERR: ' + String(csErr).slice(0, 120);
+  }
+
+  // 3) Server-side Meta CAPI LEAD
+  var lead = sendCapi_('Lead', {
+    eventId: eventId, externalId: ref, nom: fullName, phoneE164: phone.e164, city: city,
+    q: packInfo.qty, total: total, fbp: fbp, fbc: fbc, userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: 'smart-bathroom-uv-bundle-2in1', contentName: offerLabel
+  });
+
+  // 4) Instant Telegram alert via unified notifyTelegram_
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgMsg =
+      '🚿 NOUVELLE COMMANDE AL BARAKA ELECTRO\n\n' +
+      '👤 Nom: ' + fullName + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + city + (address && address !== city ? ' (' + address + ')' : '') + '\n' +
+      '📦 Offre: ' + offerLabel + ' — 💰 ' + total + ' DH\n' +
+      '🚚 COD Solutions: ' + csStatus + '\n' +
+      '📲 Source: ' + (src || 'Direct') + '\n' +
+      '🔖 Réf: ' + ref;
+    tg = notifyTelegram_(tgMsg);
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('bathroom telegram: ' + tgErr);
+  }
+
+  // 5) Update Bathroom_Orders row with CAPI + COD Solutions + Telegram status
+  if (rowIndex > 1) {
+    var lock2 = LockService.getScriptLock();
+    try {
+      if (lock2.tryLock(20000)) {
+        var sh2 = bathSheet_();
+        if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
+        if (rowIndex > 1) {
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          sh2.getRange(rowIndex, 20).setValue(csStatus);
+          sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+        }
+      }
+    } catch (rowErr) {
+      console.warn('bathroom row update: ' + rowErr);
+    } finally {
+      try { lock2.releaseLock(); } catch (_) {}
+    }
+  }
+
+  cache.put('ref:' + ref, ref, 21600);
+  return out({ ok: true, order: ref, sheet: BATH_SHEET_NAME, codSolutions: csStatus, capi: lead.ok, telegram: tg.ok });
+}
+
+// =====================================================================================
+// 8. FUTURE-PROOF GENERIC FALLBACK HANDLER -> "Other_Orders"
+//    Any unknown `product` key (e.g. 'omega3_pack') is NEVER dropped or misrouted.
+// =====================================================================================
+function handleGenericPost_(o, prodKey) {
+  var cleanProd = clean_(prodKey, 60).replace(/[^\w\-]/g, '_') || 'unknown';
+  var nom = clean_(o.nom || o.full_name, 80);
+  var phone = normPhone_(o.tel || o.phone);
+  var ville = clean_(o.ville || o.city, 60);
+  var adresse = clean_(o.adresse || o.address, 200) || ville;
+  var src = clean_(o.src, 120);
+  var q = Math.max(1, parseInt(o.q, 10) || 1);
+  var parsedPrice = Number(String(o.price != null ? o.price : (o.total != null ? o.total : 0)).replace(',', '.').replace(/[^\d.]/g, '')) || 0;
+  var total = parsedPrice > 0 ? parsedPrice : 0;
+  var offerLabel = clean_(o.pack_name || o.offer, 160) || (cleanProd + ' (x' + q + ')');
+  var rawId = String(o.id || '').replace(/[^\w-]/g, '').slice(0, 30);
+  var ref = 'ALB-OTH-' + (rawId || ('auto_' + Date.now().toString(36)));
+  var eventId = clean_(o.event_id, 80).replace(/[^\w-]/g, '') || ('lead_' + ref);
+  var fbp = clean_(o.fbp, 120), fbc = clean_(o.fbc, 300);
+  var userAgent = clean_(o.user_agent || o.client_user_agent, 500);
+  var sourceUrl = clean_(o.event_source_url, 500) || 'https://wassimcreator.github.io/al-baraka-cosmetique/';
+  var sourceNotes = ['Product: ' + cleanProd, src ? ('UTM: ' + src) : ''].filter(Boolean).join(' | ');
+
+  if (isHoneypot_(o)) {
+    try {
+      var hpLock = LockService.getScriptLock();
+      if (hpLock.tryLock(10000)) {
+        try {
+          otherSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), safe_(offerLabel), total, 'SPAM?',
+            'Honeypot | ' + sourceNotes, safe_(adresse), ref || 'ALB-OTH-hp', 'SKIP (honeypot)',
+            ref || 'ALB-OTH-hp', '', '', '', safe_(sourceUrl), false, false, '', 'SKIP (honeypot)', cleanProd
+          ]);
+        } finally { hpLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: true });
+  }
+
+  if (nom.length < 2 || !phone.valid || ville.length < 2) {
+    return out({ ok: false, error: 'missing fields' });
+  }
+
+  var cache = CacheService.getScriptCache();
+  var done = cache.get('ref:' + ref);
+  if (done) return out({ ok: true, order: done, dedup: true });
+
+  var phoneKey = 'tel:oth:' + phone.e164;
+  var hourKey = 'hr:oth:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
+  var nPhone = +(cache.get(phoneKey) || 0);
+  var nHour = +(cache.get(hourKey) || 0);
+  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
+    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
+    try {
+      var limLock = LockService.getScriptLock();
+      if (limLock.tryLock(10000)) {
+        try {
+          otherSheet_().appendRow([
+            new Date(), safe_(nom), "'" + phone.local, safe_(ville), safe_(offerLabel), total, 'LIMITE',
+            limitErr + ' | ' + sourceNotes, safe_(adresse), ref, 'SKIP (limite)',
+            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)', cleanProd
+          ]);
+        } finally { limLock.releaseLock(); }
+      }
+    } catch (_) {}
+    return out({ ok: false, error: limitErr });
+  }
+  cache.put(phoneKey, String(nPhone + 1), 21600);
+  cache.put(hourKey, String(nHour + 1), 3600);
+
+  var city = null;
+  try { city = findCity_(ville); } catch (_) { city = null; }
+  var displayCity = city ? city.name : ville;
+
+  // 1) Sheet-first guaranteed backup to "Other_Orders"
+  var rowIndex = 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  try {
+    var sh = otherSheet_();
+    sh.appendRow([
+      new Date(), safe_(nom), "'" + phone.local, safe_(displayCity), safe_(offerLabel), total,
+      'Nouveau', safe_(sourceNotes), safe_(adresse), ref, '',
+      ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'PENDING', cleanProd
+    ]);
+    rowIndex = sh.getLastRow();
+    try { sh.getRange(rowIndex, 7).setDataValidation(statutRule_()); } catch (_) {}
+  } finally {
+    lock.releaseLock();
+  }
+
+  // 2) Server-side Meta CAPI Lead (only if price > 0)
+  var lead = total > 0
+    ? sendCapi_('Lead', {
+        eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
+        city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
+        userAgent: userAgent, sourceUrl: sourceUrl,
+        contentId: cleanProd, contentName: offerLabel
+      })
+    : { ok: false, text: 'SKIP (price 0)' };
+
+  // 3) ALWAYS fire Telegram alert so no new product order is ever missed
+  var tg = { ok: false, status: 'ERR' };
+  try {
+    var tgMsg =
+      '📦 NOUVELLE COMMANDE (' + cleanProd.toUpperCase() + ')\n\n' +
+      '👤 Nom: ' + nom + '\n' +
+      '📞 Tél: ' + phone.local + '\n' +
+      '📍 Ville: ' + (displayCity || ville) + (adresse && adresse !== displayCity ? ' (' + adresse + ')' : '') + '\n' +
+      '📦 Offre: ' + offerLabel + (total > 0 ? ' — 💰 ' + total + ' DH' : '') + '\n' +
+      '📲 Source: ' + (src || 'Direct') + '\n' +
+      '🔖 Réf: ' + ref;
+    tg = notifyTelegram_(tgMsg);
+  } catch (tgErr) {
+    tg = { ok: false, status: 'ERR: ' + String(tgErr).slice(0, 120) };
+    console.warn('generic telegram: ' + tgErr);
+  }
+
+  // 4) Update Other_Orders row with CAPI + Telegram status
+  if (rowIndex > 1) {
+    var lock2 = LockService.getScriptLock();
+    try {
+      if (lock2.tryLock(20000)) {
+        var sh2 = otherSheet_();
+        if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
+        if (rowIndex > 1) {
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+        }
+      }
+    } catch (rowErr) {
+      console.warn('generic row update: ' + rowErr);
+    } finally {
+      try { lock2.releaseLock(); } catch (_) {}
+    }
+  }
+
+  cache.put('ref:' + ref, ref, 21600);
+  return out({ ok: true, order: ref, sheet: OTHER_SHEET_NAME, product: cleanProd, capi: lead.ok, telegram: tg.ok });
+}
+
+// =====================================================================================
+// 9. META CONVERSIONS API (Lead & Purchase)
+// =====================================================================================
 function sendCapi_(eventName, info) {
   try {
     if (CAPI_EVENTS.indexOf(eventName) < 0) return { ok: false, text: 'ERR bad event ' + eventName };
@@ -295,15 +1230,14 @@ function sendCapi_(eventName, info) {
       event_name: eventName,
       event_time: Math.floor(Date.now() / 1000),
       event_id: String(info.eventId),
-      // Meta refuses a "website" event without the browser's user agent: old rows that have none go as system_generated.
       action_source: info.userAgent ? 'website' : 'system_generated',
       event_source_url: info.sourceUrl || DEFAULT_SOURCE_URL,
       user_data: userData_(info),
       custom_data: {
         currency: 'MAD',
         value: +info.total,
-        content_ids: ['collagene-25'],
-        content_name: 'Collagène marin · 25 gommes',
+        content_ids: [info.contentId || 'collagene-25'],
+        content_name: info.contentName || 'Collagène marin · 25 gommes',
         content_type: 'product',
         num_items: +info.q || 1
       }
@@ -325,9 +1259,6 @@ function sendCapi_(eventName, info) {
   }
 }
 
-// Hashed as Meta asks: lowercase, trimmed, SHA-256. Phone = 212XXXXXXXXX (no +, no spaces).
-// external_id = the order reference (ALB-…), hashed, the same on the Lead and the Purchase.
-// fbp, fbc and the user agent are sent unhashed.
 function userData_(info) {
   var words = String(info.nom || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
   var ud = { ph: [sha256_(info.phoneE164)], country: [sha256_('ma')] };
@@ -344,35 +1275,92 @@ function userData_(info) {
 }
 
 // =====================================================================================
-// Statut set by hand: Confirmé -> the row's one Purchase (Livré only if none was sent yet).
+// 10. INSTALLABLE "ON EDIT" TRIGGER -> META CAPI PURCHASE (Confirmé / Livré)
+//     Supports ALL sheets: Collagène, Mélatonine, Packs, Bathroom, and Other_Orders.
 // =====================================================================================
-
-// For an INSTALLABLE "On edit" trigger (a simple onEdit may not call Meta).
-// Edits made by this script (doPost) never fire it, only edits made by a person.
 function handleStatusEdit(e) {
   if (!e || !e.range) return;
   var sh = e.range.getSheet();
-  if (sh.getName() !== SHEET_NAME) return;
-  var c = trackCols_(sh), col = c.statut;
-  // phone, address, notes, any other column: nothing happens
-  if (e.range.getColumn() > col || e.range.getLastColumn() < col) return;
-  var lock = LockService.getScriptLock(); // two quick edits of the same row must not both send
+  var name = sh.getName();
+  var isStandard = (
+    name === MEL_SHEET_NAME ||
+    name === PACK_GUMMIES_SHEET ||
+    name === PACK_SLEEP_VITC_SHEET ||
+    name === OTHER_SHEET_NAME
+  );
+  var isBath = (name === BATH_SHEET_NAME);
+  var isCol = (name === SHEET_NAME);
+  if (!isCol && !isStandard && !isBath) return;
+
+  var c = isCol ? trackCols_(sh) : headerMap_(sh);
+  var col = isCol ? c.statut : (c['Status'] || 7);
+  if (!col || e.range.getColumn() > col || e.range.getLastColumn() < col) return;
+
+  var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) { console.warn('handleStatusEdit: busy, set the statut again'); return; }
   try {
     for (var r = Math.max(2, e.range.getRow()); r <= e.range.getLastRow(); r++) {
-      try { statusRow_(sh, c, r); } catch (err) { console.warn('statut row ' + r + ': ' + err); }
+      try {
+        if (isBath) bathStatusRow_(sh, c, r);
+        else if (isStandard) standardStatusRow_(sh, c, r, name);
+        else statusRow_(sh, c, r);
+      } catch (err) { console.warn('statut row ' + r + ': ' + err); }
     }
   } finally {
     lock.releaseLock();
   }
 }
 
-function statusRow_(sh, c, r) {
-  var v = sh.getRange(r, 1, 1, sh.getLastColumn()).getValues()[0]; // read AFTER the lock: fresh values
+function standardStatusRow_(sh, c, r, sheetName) {
+  var v = sh.getRange(r, 1, 1, sh.getLastColumn()).getValues()[0];
   var get = function (name) { return c[name] ? v[c[name] - 1] : ''; };
-  if (!isPurchaseStatut_(get('statut'))) return;                   // Nouveau, Expédié, Retour…: nothing
-  if (isTrue_(get('purchase_sent'))) return;                       // sent on Confirmé (or Livré): never twice
-  if (/^OK/.test(String(get('CAPI_Status')))) {                    // old script already sent a Purchase
+  if (!isPurchaseStatut_(get('Status'))) return;
+  if (isTrue_(get('purchase_sent'))) return;
+  var ref = String(get('external_reference') || get('Ref') || '').trim();
+  var phone = normPhone_(String(get('Phone')).replace(/^'/, ''));
+  var total = +String(get('Price')).replace(',', '.').replace(/[^\d.]/g, '');
+  var offerText = String(get('Offer/Pack') || '');
+  var q = /2/.test(offerText) ? 2 : 1;
+  var capiCol = c['CAPI_Status'] || 11;
+  if (!ref || !phone.valid || !(total > 0)) {
+    sh.getRange(r, capiCol).setValue('Purchase ERR: Ref, Phone ou Price invalide. Corrigez puis remettez Status');
+    return;
+  }
+
+  var contentId = 'melatonine-gummies';
+  var contentName = 'Mélatonine Gummies · Sommeil & Récupération';
+  var defaultUrl = MEL_DEFAULT_SOURCE_URL;
+  if (sheetName === PACK_GUMMIES_SHEET) {
+    contentId = PACK_CONFIGS.bundle.contentId;
+    contentName = PACK_CONFIGS.bundle.contentName;
+    defaultUrl = PACK_CONFIGS.bundle.defaultUrl;
+  } else if (sheetName === PACK_SLEEP_VITC_SHEET) {
+    contentId = PACK_CONFIGS.sleep_vitc_pack.contentId;
+    contentName = PACK_CONFIGS.sleep_vitc_pack.contentName;
+    defaultUrl = PACK_CONFIGS.sleep_vitc_pack.defaultUrl;
+  } else if (sheetName === OTHER_SHEET_NAME) {
+    contentId = String(get('Product') || 'other-product');
+    contentName = offerText || contentId;
+    defaultUrl = 'https://wassimcreator.github.io/al-baraka-cosmetique/';
+  }
+
+  var res = sendCapi_('Purchase', {
+    eventId: 'purchase_' + ref, externalId: ref,
+    nom: get('Full Name'), phoneE164: phone.e164, city: get('City'), q: q, total: total,
+    fbp: String(get('fbp') || ''), fbc: String(get('fbc') || ''),
+    userAgent: String(get('user_agent') || ''), sourceUrl: String(get('event_source_url') || defaultUrl),
+    contentId: contentId, contentName: contentName
+  });
+  sh.getRange(r, capiCol).setValue('Purchase ' + res.text);
+  if (res.ok) setCells_(sh, r, c, { purchase_sent: true, purchase_sent_at: new Date() });
+}
+
+function statusRow_(sh, c, r) {
+  var v = sh.getRange(r, 1, 1, sh.getLastColumn()).getValues()[0];
+  var get = function (name) { return c[name] ? v[c[name] - 1] : ''; };
+  if (!isPurchaseStatut_(get('statut'))) return;
+  if (isTrue_(get('purchase_sent'))) return;
+  if (/^OK/.test(String(get('CAPI_Status')))) {
     setCells_(sh, r, c, { purchase_sent_at: 'déjà envoyé à la commande (ancien script)' });
     return;
   }
@@ -387,19 +1375,64 @@ function statusRow_(sh, c, r) {
     eventId: 'purchase_' + ref, externalId: ref,
     nom: get('Nom'), phoneE164: phone.e164, city: get('Ville'), q: get('Boîtes'), total: total,
     fbp: String(get('fbp') || ''), fbc: String(get('fbc') || ''),
-    userAgent: String(get('user_agent') || ''), sourceUrl: String(get('event_source_url') || '')
+    userAgent: String(get('user_agent') || ''), sourceUrl: String(get('event_source_url') || ''),
+    contentId: 'collagene-25',
+    contentName: 'Collagène marin · 25 gommes'
   });
   sh.getRange(r, 12).setValue('Purchase ' + res.text);
-  if (res.ok) setCells_(sh, r, c, { purchase_sent: true, purchase_sent_at: new Date() }); // only on HTTP 200
+  if (res.ok) setCells_(sh, r, c, { purchase_sent: true, purchase_sent_at: new Date() });
 }
 
-// "Confirmé", " CONFIRME ", "Livré", "livre" -> true. Anything else -> false.
+function bathStatusRow_(sh, c, r) {
+  var v = sh.getRange(r, 1, 1, sh.getLastColumn()).getValues()[0];
+  var get = function (name) { return c[name] ? v[c[name] - 1] : ''; };
+  if (!isPurchaseStatut_(get('Status'))) return;
+  if (isTrue_(get('purchase_sent'))) return;
+  var ref = String(get('external_reference') || get('Ref') || '').trim();
+  var phone = normPhone_(String(get('Phone')).replace(/^'/, ''));
+  var total = +String(get('Price')).replace(',', '.').replace(/[^\d.]/g, '');
+  var capiCol = c['CAPI_Status'] || 11;
+  if (!ref || !phone.valid || !(total > 0)) {
+    sh.getRange(r, capiCol).setValue('Purchase ERR: Ref, Phone ou Price invalide');
+    return;
+  }
+  var res = sendCapi_('Purchase', {
+    eventId: 'purchase_' + ref, externalId: ref,
+    nom: get('Full Name'), phoneE164: phone.e164, city: get('City'),
+    q: total >= 399 ? 4 : (total >= 249 ? 2 : 1), total: total,
+    fbp: String(get('fbp') || ''), fbc: String(get('fbc') || ''),
+    userAgent: String(get('user_agent') || ''), sourceUrl: String(get('event_source_url') || BATH_DEFAULT_SOURCE_URL),
+    contentId: 'smart-bathroom-uv-bundle-2in1',
+    contentName: String(get('Offer/Pack') || 'AL BARAKA ELECTRO · Bathroom UV Bundle')
+  });
+  sh.getRange(r, capiCol).setValue('Purchase ' + res.text);
+  if (res.ok) setCells_(sh, r, c, { purchase_sent: true, purchase_sent_at: new Date() });
+}
+
+// =====================================================================================
+// 11. SHEET & UTILITY HELPERS
+// =====================================================================================
 function isPurchaseStatut_(v) {
   return PURCHASE_STATUTS.indexOf(String(v == null ? '' : v).normalize('NFC').trim().toLowerCase()) >= 0;
 }
 function isTrue_(v) { return v === true || /^(true|vrai)$/i.test(String(v).trim()); }
 
-// Column number of each header; missing TRACK_COLS are added after the last used column.
+function headerMap_(sh) {
+  var last = Math.max(sh.getLastColumn(), 1);
+  var names = sh.getRange(1, 1, 1, last).getValues()[0].map(function (n) { return String(n).trim(); });
+  var c = {};
+  names.forEach(function (n, i) { if (n && !c[n]) c[n] = i + 1; });
+  return c;
+}
+
+function ensureCol_(sh, colName) {
+  var c = headerMap_(sh);
+  if (c[colName]) return c[colName];
+  var nextCol = Math.max(sh.getLastColumn(), 1) + 1;
+  sh.getRange(1, nextCol).setValue(colName).setFontWeight('bold');
+  return nextCol;
+}
+
 function trackCols_(sh) {
   var last = Math.max(sh.getLastColumn(), HEAD.length);
   var names = sh.getRange(1, 1, 1, last).getValues()[0].map(function (n) { return String(n).trim(); });
@@ -419,23 +1452,16 @@ function setCells_(sh, r, c, values) {
 
 function statutRule_() { return SpreadsheetApp.newDataValidation().requireValueInList(STATUTS, true).setAllowInvalid(false).build(); }
 
-// Text from the browser starting with = + - @ would be read by Sheets as a formula.
 function safe_(v) { v = String(v == null ? '' : v); return /^[=+\-@]/.test(v) ? "'" + v : v; }
 
-function findRow_(sh, ref) {
+function findRow_(sh, ref) { return findRowInCol_(sh, 2, ref); }
+
+function findRowInCol_(sh, col, ref) {
   var last = sh.getLastRow();
   if (last < 2) return 0;
-  var refs = sh.getRange(2, 2, last - 1, 1).getValues();
+  var refs = sh.getRange(2, col, last - 1, 1).getValues();
   for (var i = refs.length - 1; i >= 0; i--) if (String(refs[i][0]) === ref) return i + 2;
   return 0;
-}
-
-/** Run ONCE from the editor: adds the tracking columns and the statut list on every order row. */
-function setupTracking() {
-  var sh = sheet_(), c = trackCols_(sh), last = sh.getLastRow();
-  if (last >= 2) sh.getRange(2, c.statut, last - 1, 1).setDataValidation(statutRule_());
-  Logger.log('Colonnes prêtes. Token Meta : ' + !!PropertiesService.getScriptProperties().getProperty('META_CAPI_TOKEN') +
-    ' · Mode test : ' + (PropertiesService.getScriptProperties().getProperty('META_TEST_EVENT_CODE') || 'non'));
 }
 
 function sha256_(s) {
@@ -472,6 +1498,7 @@ function normPhone_(raw) {
 function cities_() {
   var cache = CacheService.getScriptCache(), hit = cache.get('cities');
   if (hit) return JSON.parse(hit);
+  if (!key_()) return [];
   var res = UrlFetchApp.fetch(API + '/cities/options', { headers: { Authorization: 'Bearer ' + key_() }, muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) return [];
   var list = JSON.parse(res.getContentText());
@@ -497,7 +1524,6 @@ function findCity_(name) {
   if (!n) return null;
   var list = cities_();
   for (var i = 0; i < list.length; i++) if (norm_(list[i].name) === n) return list[i];
-  // Soft fallback: strip spaces (e.g. M'DIQ -> MDIQ, TAN-TAN -> TANTAN)
   var nCompact = n.replace(/\s+/g, '');
   for (var j = 0; j < list.length; j++) if (norm_(list[j].name).replace(/\s+/g, '') === nCompact) return list[j];
   return null;
@@ -507,7 +1533,7 @@ function norm_(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 }
 function clean_(s, max) { return String(s || '').replace(/\s+/g, ' ').trim().slice(0, max); }
-function key_() { return PropertiesService.getScriptProperties().getProperty('MO_API_KEY'); }
+function key_() { return (PropertiesService.getScriptProperties().getProperty('MO_API_KEY') || '').trim(); }
 
 function sheet_() {
   var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(SHEET_NAME);
@@ -517,19 +1543,77 @@ function sheet_() {
     sh.setFrozenRows(1);
     return sh;
   }
-  // Ensure trailing CAPI_Status column header exists on already-created sheets without moving old columns
   if (sh.getLastColumn() < HEAD.length || sh.getRange(1, HEAD.length).getValue() !== HEAD[HEAD.length - 1]) {
     sh.getRange(1, HEAD.length).setValue(HEAD[HEAD.length - 1]);
   }
   return sh;
 }
 
+function melSheet_() {
+  return ensureStandardSheet_(MEL_SHEET_NAME, MEL_HEAD);
+}
+
+function packSheet_(sheetName) {
+  return ensureStandardSheet_(sheetName, MEL_HEAD);
+}
+
+function bathSheet_() {
+  return ensureStandardSheet_(BATH_SHEET_NAME, BATH_HEAD);
+}
+
+function otherSheet_() {
+  return ensureStandardSheet_(OTHER_SHEET_NAME, OTHER_HEAD);
+}
+
+function ensureStandardSheet_(sheetName, headers) {
+  var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(sheetName);
+  if (!sh) {
+    sh = ss.insertSheet(sheetName);
+    sh.appendRow(headers);
+    sh.setFrozenRows(1);
+    return sh;
+  }
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(headers);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
 function out(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 
-/** Run once from the editor to check MO_API_KEY: logs how many cities Marque Online returns. */
+// =====================================================================================
+// 12. EDITOR DIAGNOSTIC & SETUP HELPERS (Run manually from Apps Script Editor)
+// =====================================================================================
+
+/** Run ONCE from the editor: adds tracking columns & status dropdowns across all sheets. */
+function setupTracking() {
+  var sh = sheet_(), c = trackCols_(sh), last = sh.getLastRow();
+  if (last >= 2) sh.getRange(2, c.statut, last - 1, 1).setDataValidation(statutRule_());
+
+  var stdSheets = [MEL_SHEET_NAME, PACK_GUMMIES_SHEET, PACK_SLEEP_VITC_SHEET, BATH_SHEET_NAME, OTHER_SHEET_NAME];
+  var ss = SpreadsheetApp.getActive();
+  stdSheets.forEach(function (name) {
+    var s = ss.getSheetByName(name);
+    if (s) {
+      ensureCol_(s, 'TG_Status');
+      var l = s.getLastRow();
+      if (l >= 2) s.getRange(2, 7, l - 1, 1).setDataValidation(statutRule_());
+    }
+  });
+  Logger.log('Setup OK: ' + JSON.stringify(getHealthStatus_()));
+}
+
+/** Run once from the editor to verify MO_API_KEY. */
 function testKey() { CacheService.getScriptCache().remove('cities'); Logger.log(cities_().length + ' villes'); }
 
-/** Run once from the editor to check META_CAPI_TOKEN + META_TEST_EVENT_CODE (sends a test Lead). */
+/** Run once from the editor to verify Telegram delivery (TG_BOT_TOKEN + TG_CHAT_ID or TelegramNotify.js). */
+function testTelegram() {
+  var res = notifyTelegram_('✅ Test AL BARAKA Backend v' + BACKEND_VERSION + ' — Telegram connecté avec succès !');
+  Logger.log('Telegram test: ' + JSON.stringify(res));
+}
+
+/** Run once from the editor to verify META_CAPI_TOKEN + META_TEST_EVENT_CODE. */
 function testCapi() {
   var status = sendCapi_('Lead', {
     eventId: 'lead_test_' + Date.now(),
