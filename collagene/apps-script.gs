@@ -27,7 +27,7 @@
  *   5. 1-click Health Check: GET `<WEB_APP_URL>?action=health` (returns boolean config status, zero secrets).
  */
 
-var BACKEND_VERSION = '2.3.0';
+var BACKEND_VERSION = '2.4.0';
 
 // =====================================================================================
 // 1. GLOBAL CONFIGURATION
@@ -88,6 +88,10 @@ var CONFORT_MAMAN_SHEET = 'Confort_Maman_Orders';
 var CONFORT_MAMAN_PRICES = { 1: 199, 2: 329 };
 var CONFORT_MAMAN_DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/confort-maman/';
 var CONFORT_MAMAN_DEFAULT_SIZE_NOTE = 'مقاس قابل للتعديل بالـ Velcro (3–10 أشهر وبعد الولادة)';
+// Isolated TajerCOD Google Sheet (privacy-first: zero site URLs, zero other products)
+var TAJERCOD_CM_SHEET_ID = '1CoWPUmZzD2TsmOqy5_ymYh05b8krqfNQa1uHwRcQZMs';
+var TAJERCOD_CM_TAB_NAME = 'orders';
+var TAJERCOD_CM_SKU = 'ceinture-de-grossesse';
 
 // Future-proof generic fallback sheet
 var OTHER_SHEET_NAME = 'Other_Orders';
@@ -307,6 +311,7 @@ function getHealthStatus_() {
     hasTelegram: hasTelegram,
     telegramMode: tgMode,
     hasCodSolutionsKey: hasCodSolutionsKey,
+    hasTajerCodConfortMaman: !!String(props.getProperty('TAJERCOD_CM_SHEET_ID') || TAJERCOD_CM_SHEET_ID || '').trim(),
     optionalProductIds: {
       melatonine: !!String(props.getProperty('MEL_PRODUCT_ID') || '').trim(),
       bundle: !!String(props.getProperty('BUNDLE_PRODUCT_ID') || '').trim(),
@@ -1242,6 +1247,18 @@ function handleConfortMamanPost_(o) {
     ? { ok: false, text: 'SKIP (test order — Meta algorithm protected)' }
     : sendCapi_('Purchase', Object.assign({ eventId: purchaseEventId }, cmCapiBase));
 
+  // 2B) Sync real orders to isolated TajerCOD Google Sheet (skipped on owner test orders)
+  var tajer = syncConfortMamanToTajerCod_({
+    isTest: isTest,
+    ref: ref,
+    nom: nom,
+    phoneLocal: phone.local,
+    city: displayCity || ville,
+    q: q,
+    total: total,
+    sizeNote: sizeNote
+  });
+
   // 3) Instant Telegram alert via unified notifyTelegram_
   var tg = { ok: false, status: 'ERR' };
   try {
@@ -1252,6 +1269,7 @@ function handleConfortMamanPost_(o) {
       '📍 Ville: ' + (displayCity || ville) + '\n' +
       '📦 Offre: ' + offerLabel + ' — 💰 ' + total + ' DH\n' +
       '📏 المقاس: ' + sizeNote + '\n' +
+      '🚚 TajerCOD: ' + tajer.status + '\n' +
       '💬 WhatsApp: https://wa.me/' + phone.e164 + '\n' +
       '📲 Source: ' + (src || 'Direct') + '\n' +
       '🔖 Réf: ' + ref;
@@ -1261,7 +1279,7 @@ function handleConfortMamanPost_(o) {
     console.warn('confort_maman telegram: ' + tgErr);
   }
 
-  // 4) Update Sheet row with CAPI (Lead + Purchase) + Telegram status (purchase_sent=true prevents onEdit duplicate)
+  // 4) Update Sheet row with CAPI (Lead + Purchase) + TajerCOD + Telegram status (purchase_sent=true prevents onEdit duplicate)
   if (rowIndex > 1) {
     var lock2 = LockService.getScriptLock();
     try {
@@ -1276,6 +1294,7 @@ function handleConfortMamanPost_(o) {
             sh2.getRange(rowIndex, 19).setValue(new Date());
           }
           sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
+          sh2.getRange(rowIndex, ensureCol_(sh2, 'TajerCOD_Status')).setValue(tajer.status);
         }
       }
     } catch (rowErr) {
@@ -1285,7 +1304,41 @@ function handleConfortMamanPost_(o) {
     }
   }
 
-  return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, capi: lead.ok, purchaseCapi: purchase.ok, telegram: tg.ok });
+  return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, capi: lead.ok, purchaseCapi: purchase.ok, tajercod: tajer.ok, telegram: tg.ok });
+}
+
+function syncConfortMamanToTajerCod_(order) {
+  try {
+    if (order && order.isTest) {
+      return { ok: false, status: 'SKIP (test order)' };
+    }
+    var props = PropertiesService.getScriptProperties();
+    var sheetId = String(props.getProperty('TAJERCOD_CM_SHEET_ID') || TAJERCOD_CM_SHEET_ID || '').trim();
+    var tabName = String(props.getProperty('TAJERCOD_CM_TAB_NAME') || TAJERCOD_CM_TAB_NAME || 'orders').trim();
+    var sku = String(props.getProperty('TAJERCOD_CM_SKU') || TAJERCOD_CM_SKU || 'ceinture-de-grossesse').trim();
+    if (!sheetId) return { ok: false, status: 'SKIP (no sheet ID)' };
+
+    var extSs = SpreadsheetApp.openById(sheetId);
+    var extSh = extSs.getSheetByName(tabName) || extSs.getSheets()[0];
+    if (!extSh) return { ok: false, status: 'ERR (tab missing)' };
+
+    var dateStr = Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyy-MM-dd HH:mm:ss');
+    extSh.appendRow([
+      dateStr,
+      safe_(order.nom),
+      "'" + String(order.phoneLocal || ''),
+      safe_(order.city),
+      sku,
+      Number(order.q) || 1,
+      Number(order.total) || 199,
+      safe_(String(order.sizeNote || '') + ' | Ref: ' + String(order.ref || '')),
+      'توصيل مجاني - الدفع عند الاستلام'
+    ]);
+    return { ok: true, status: 'OK (' + sku + ')' };
+  } catch (err) {
+    console.warn('tajercod sync error: ' + err);
+    return { ok: false, status: 'ERR: ' + String(err || '').slice(0, 120) };
+  }
 }
 
 // =====================================================================================
