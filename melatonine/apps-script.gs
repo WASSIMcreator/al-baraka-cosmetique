@@ -27,7 +27,7 @@
  *   5. 1-click Health Check: GET `<WEB_APP_URL>?action=health` (returns boolean config status, zero secrets).
  */
 
-var BACKEND_VERSION = '2.1.0';
+var BACKEND_VERSION = '2.2.0';
 
 // =====================================================================================
 // 1. GLOBAL CONFIGURATION
@@ -119,8 +119,8 @@ var BATH_PACKS = {
 var PURCHASE_STATUTS = ['confirmé', 'confirme', 'livré', 'livre'];
 var CAPI_EVENTS = ['Lead', 'Purchase'];
 var STATUTS = ['Nouveau', 'Confirmé', 'Expédié', 'Livré', 'Retour', 'Annulé'];
-var MAX_PER_PHONE = 3;    // orders per phone in 6 hours (anti-spam)
-var MAX_PER_HOUR = 120;   // global safety cap per hour across all phones
+var MAX_PER_PHONE = 999999; // anti-spam phone block disabled (never block real customers or owner tests)
+var MAX_PER_HOUR = 999999;  // hourly cap disabled (zero dropped/blocked orders)
 var META_PIXEL_ID = '4547426528828820';
 var META_GRAPH_VER = 'v21.0';
 var DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/al-baraka-cosmetique/collagene/';
@@ -374,7 +374,9 @@ function notifyTelegram_(msg) {
 }
 
 function isHoneypot_(o) {
-  return !!(clean_(o.hp, 50) || clean_(o.hp_website, 50) || clean_(o.alb_hp_url, 50) || clean_(o.website_url, 50));
+  // Disabled: mobile browsers (Chrome/Samsung/iOS Password & Address Autofill) frequently
+  // populate hidden inputs, which previously caused orders to be logged as SPAM? without Telegram.
+  return false;
 }
 
 // =====================================================================================
@@ -384,7 +386,7 @@ function handleCollagenePost_(o) {
   var nom = clean_(o.nom || o.full_name, 80);
   var phone = normPhone_(o.tel || o.phone);
   var ville = clean_(o.ville || o.city, 60);
-  var adresse = clean_(o.adresse || o.address, 200);
+  var adresse = clean_(o.adresse || o.address, 200) || ville;
   var src = clean_(o.src, 120);
   var q = o.q == 2 ? 2 : 1;
   var total = PRICES[q];
@@ -408,7 +410,7 @@ function handleCollagenePost_(o) {
     return out({ ok: true });
   }
 
-  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
+  if (nom.length < 1 || !phone.valid || !ville) {
     return out({ ok: false, error: 'missing fields' });
   }
 
@@ -548,7 +550,7 @@ function handleMelatoninePost_(o) {
   var nom = clean_(o.nom || o.full_name, 80);
   var phone = normPhone_(o.tel || o.phone);
   var ville = clean_(o.ville || o.city, 60);
-  var adresse = clean_(o.adresse || o.address, 200);
+  var adresse = clean_(o.adresse || o.address, 200) || ville;
   var src = clean_(o.src, 120);
   var q = o.q == 2 ? 2 : 1;
   var total = MEL_PRICES[q];
@@ -581,7 +583,7 @@ function handleMelatoninePost_(o) {
     return out({ ok: true });
   }
 
-  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
+  if (nom.length < 1 || !phone.valid || !ville) {
     return out({ ok: false, error: 'missing fields' });
   }
 
@@ -722,7 +724,7 @@ function handlePackPost_(o, prodKey) {
   var nom = clean_(o.nom || o.full_name, 80);
   var phone = normPhone_(o.tel || o.phone);
   var ville = clean_(o.ville || o.city, 60);
-  var adresse = clean_(o.adresse || o.address, 200);
+  var adresse = clean_(o.adresse || o.address, 200) || ville;
   var src = clean_(o.src, 120);
   var q = o.q == 2 ? 2 : 1;
   var total = cfg.prices[q];
@@ -751,7 +753,7 @@ function handlePackPost_(o, prodKey) {
     return out({ ok: true });
   }
 
-  if (nom.length < 2 || !phone.valid || !ville || adresse.length < 3) {
+  if (nom.length < 1 || !phone.valid || !ville) {
     return out({ ok: false, error: 'missing fields' });
   }
 
@@ -1148,7 +1150,7 @@ function handleConfortMamanPost_(o) {
     return out({ ok: true });
   }
 
-  if (nom.length < 2 || !phone.valid || ville.length < 2) {
+  if (nom.length < 1 || !phone.valid || ville.length < 1) {
     return out({ ok: false, error: 'missing fields' });
   }
 
@@ -1157,36 +1159,15 @@ function handleConfortMamanPost_(o) {
     return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, dedup: true });
   }
 
-  var phoneKey = 'tel:cm:' + phone.e164;
-  var hourKey = 'hr:cm:' + Utilities.formatDate(new Date(), 'Africa/Casablanca', 'yyyyMMddHH');
-  var nPhone = +(cache.get(phoneKey) || 0);
-  var nHour = +(cache.get(hourKey) || 0);
-  if (nPhone >= MAX_PER_PHONE || nHour >= MAX_PER_HOUR) {
-    var limitErr = nPhone >= MAX_PER_PHONE ? 'too many' : 'too many orders this hour';
-    try {
-      var limLock = LockService.getScriptLock();
-      if (limLock.tryLock(10000)) {
-        try {
-          confortMamanSheet_().appendRow([
-            new Date(), safe_(nom), "'" + phone.local, safe_(ville), offerLabel, total, 'LIMITE',
-            limitErr + ' | ' + sourceNotes, '', ref, 'SKIP (limite)',
-            ref, safe_(fbp), safe_(fbc), safe_(userAgent), safe_(sourceUrl), false, false, '', 'SKIP (limite)'
-          ]);
-        } finally { limLock.releaseLock(); }
-      }
-    } catch (_) {}
-    return out({ ok: false, error: limitErr });
-  }
-
   var city = null;
   try { city = findCity_(ville); } catch (_) { city = null; }
   var displayCity = city ? city.name : ville;
 
-  // 1) Atomic lock: dedup (Cache + Sheet Ref col) BEFORE appending -> zero duplicates from sendBeacon + fetch
+  // 1) Atomic lock: dedup (Cache + Sheet Ref col) BEFORE appending -> zero duplicates, zero rate-limit blocks
   var rowIndex = 0;
   var isDup = false;
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return out({ ok: false, error: 'busy' });
+  if (!lock.tryLock(30000)) return out({ ok: false, error: 'busy' });
   try {
     if (cache.get('ref:' + ref)) {
       isDup = true;
@@ -1197,8 +1178,6 @@ function handleConfortMamanPost_(o) {
         isDup = true;
       } else {
         cache.put('ref:' + ref, ref, 21600);
-        cache.put(phoneKey, String(nPhone + 1), 21600);
-        cache.put(hourKey, String(nHour + 1), 3600);
         sh.appendRow([
           new Date(), safe_(nom), "'" + phone.local, safe_(displayCity), offerLabel, total,
           'Nouveau', safe_(sourceNotes), '', ref, '',
@@ -1682,9 +1661,12 @@ function toAsciiDigits_(s) {
 }
 
 function normPhone_(raw) {
-  var s = toAsciiDigits_(raw).replace(/[^\d+]/g, '');
+  var s = toAsciiDigits_(raw)
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\u00a0\s\-.()]/g, '')
+    .replace(/[^\d+]/g, '');
   if (s.indexOf('00212') === 0) s = '+212' + s.slice(5);
   var d = s.replace(/\D/g, '');
+  if (/^2120[5-7]\d{8}$/.test(d)) d = '212' + d.slice(4);
   var e164 = '';
   if (/^212[5-7]\d{8}$/.test(d)) e164 = d;
   else if (/^0[5-7]\d{8}$/.test(d)) e164 = '212' + d.slice(1);
