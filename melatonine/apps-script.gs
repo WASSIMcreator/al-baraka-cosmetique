@@ -1195,14 +1195,17 @@ function handleConfortMamanPost_(o) {
     return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, dedup: true });
   }
 
-  // 2) Server-side Meta CAPI Lead
-  var lead = sendCapi_('Lead', {
-    eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
-    city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
-    userAgent: userAgent, sourceUrl: sourceUrl,
-    contentId: 'confort-maman-belt-3in1',
-    contentName: 'Confort Maman 3-in-1 Maternity Support Belt'
-  });
+  // 2) Server-side Meta CAPI Lead (skipped automatically on owner test orders to keep Meta algorithm 100% clean)
+  var isTest = isTestOrder_(o, nom, src);
+  var lead = isTest
+    ? { ok: false, text: 'SKIP (test order — Meta algorithm protected)' }
+    : sendCapi_('Lead', {
+        eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
+        city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
+        userAgent: userAgent, sourceUrl: sourceUrl,
+        contentId: 'confort-maman-belt-3in1',
+        contentName: 'Confort Maman 3-in-1 Maternity Support Belt'
+      });
 
   // 3) Instant Telegram alert via unified notifyTelegram_
   var tg = { ok: false, status: 'ERR' };
@@ -1388,12 +1391,22 @@ function handleGenericPost_(o, prodKey) {
   return out({ ok: true, order: ref, sheet: OTHER_SHEET_NAME, product: cleanProd, capi: lead.ok, telegram: tg.ok });
 }
 
+function isTestOrder_(o, nom, src) {
+  if (o && (o.is_test === true || o.is_test === 'true' || o.is_test === '1')) return true;
+  if (/^(live_test|test)$/i.test(String(src || '').trim())) return true;
+  if (/(^|\s)(test|تيست)(\s|$)/i.test(String(nom || '').trim())) return true;
+  return false;
+}
+
 // =====================================================================================
 // 9. META CONVERSIONS API (Lead & Purchase)
 // =====================================================================================
 function sendCapi_(eventName, info) {
   try {
     if (CAPI_EVENTS.indexOf(eventName) < 0) return { ok: false, text: 'ERR bad event ' + eventName };
+    if (info && /(^|\s)(test|تيست)(\s|$)/i.test(String(info.nom || '').trim())) {
+      return { ok: false, text: 'SKIP (test order — Meta algorithm protected)' };
+    }
     var props = PropertiesService.getScriptProperties();
     var token = props.getProperty('META_CAPI_TOKEN');
     if (!token) return { ok: false, text: 'SKIP (no META_CAPI_TOKEN)' };
