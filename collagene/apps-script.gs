@@ -27,7 +27,7 @@
  *   5. 1-click Health Check: GET `<WEB_APP_URL>?action=health` (returns boolean config status, zero secrets).
  */
 
-var BACKEND_VERSION = '2.2.0';
+var BACKEND_VERSION = '2.3.0';
 
 // =====================================================================================
 // 1. GLOBAL CONFIGURATION
@@ -122,6 +122,7 @@ var STATUTS = ['Nouveau', 'Confirmé', 'Expédié', 'Livré', 'Retour', 'Annulé
 var MAX_PER_PHONE = 999999; // anti-spam phone block disabled (never block real customers or owner tests)
 var MAX_PER_HOUR = 999999;  // hourly cap disabled (zero dropped/blocked orders)
 var META_PIXEL_ID = '4547426528828820';
+var DZ_META_PIXEL_ID = '1521469313162842';
 var META_GRAPH_VER = 'v21.0';
 var DEFAULT_SOURCE_URL = 'https://wassimcreator.github.io/al-baraka-cosmetique/collagene/';
 
@@ -282,6 +283,7 @@ function getHealthStatus_() {
   var props = PropertiesService.getScriptProperties();
   var hasMoKey = !!String(props.getProperty('MO_API_KEY') || '').trim();
   var hasMetaToken = !!String(props.getProperty('META_CAPI_TOKEN') || '').trim();
+  var hasDzMetaToken = !!String(props.getProperty('DZ_META_CAPI_TOKEN') || '').trim();
   var hasMetaTest = !!String(props.getProperty('META_TEST_EVENT_CODE') || '').trim();
   var hasCodSolutionsKey = !!String(props.getProperty('COD_SOLUTIONS_API_KEY') || '').trim();
   var hasTgFn = (typeof sendTelegramMsgAlbaraka_ === 'function');
@@ -300,6 +302,7 @@ function getHealthStatus_() {
     timestamp: new Date().toISOString(),
     hasMoKey: hasMoKey,
     hasMetaToken: hasMetaToken,
+    hasDzMetaToken: hasDzMetaToken,
     metaTestMode: hasMetaTest,
     hasTelegram: hasTelegram,
     telegramMode: tgMode,
@@ -833,13 +836,22 @@ function handlePackPost_(o, prodKey) {
     }
   }
 
-  // 3) Server-side Meta CAPI Lead
-  var lead = sendCapi_('Lead', {
-    eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
+  // 3) Server-side Meta CAPI Lead + instant Purchase on Pixel 1521469313162842 (deduped via event_id & purchase_event_id)
+  var packPurEventId = clean_(o.purchase_event_id, 80).replace(/[^\w-]/g, '') || ('pur_' + (rawId || ref));
+  var isPackTest = isTestOrder_(o, nom, src);
+  var packCapiBase = {
+    pixelId: DZ_META_PIXEL_ID,
+    externalId: ref, nom: nom, phoneE164: phone.e164,
     city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
     userAgent: userAgent, sourceUrl: sourceUrl,
     contentId: cfg.contentId, contentName: cfg.contentName
-  });
+  };
+  var lead = isPackTest
+    ? { ok: false, text: 'SKIP (test order)' }
+    : sendCapi_('Lead', Object.assign({ eventId: eventId }, packCapiBase));
+  var purchase = isPackTest
+    ? { ok: false, text: 'SKIP (test order)' }
+    : sendCapi_('Purchase', Object.assign({ eventId: packPurEventId }, packCapiBase));
 
   // 4) Instant Telegram alert via unified notifyTelegram_
   var tg = { ok: false, status: 'ERR' };
@@ -868,8 +880,12 @@ function handlePackPost_(o, prodKey) {
         if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
         if (rowIndex > 1) {
           if (moStatus !== 'SHEET ONLY') sh2.getRange(rowIndex, 8).setValue(safe_('MO: ' + moStatus + ' | ' + sourceNotes));
-          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text + ' | Purchase ' + purchase.text);
           sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          if (purchase.ok) {
+            sh2.getRange(rowIndex, 18).setValue(true);
+            sh2.getRange(rowIndex, 19).setValue(new Date());
+          }
           sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
         }
       }
@@ -1061,12 +1077,21 @@ function handleBathroomPost_(o) {
     csStatus = 'ERR: ' + String(csErr).slice(0, 120);
   }
 
-  // 3) Server-side Meta CAPI LEAD
-  var lead = sendCapi_('Lead', {
-    eventId: eventId, externalId: ref, nom: fullName, phoneE164: phone.e164, city: city,
+  // 3) Server-side Meta CAPI LEAD + instant PURCHASE on Pixel 1521469313162842
+  var bathPurEventId = clean_(o.purchase_event_id, 80).replace(/[^\w-]/g, '') || ('pur_' + (rawId || ref));
+  var isBathTest = isTestOrder_(o, fullName, src);
+  var bathCapiBase = {
+    pixelId: DZ_META_PIXEL_ID,
+    externalId: ref, nom: fullName, phoneE164: phone.e164, city: city,
     q: packInfo.qty, total: total, fbp: fbp, fbc: fbc, userAgent: userAgent, sourceUrl: sourceUrl,
     contentId: 'smart-bathroom-uv-bundle-2in1', contentName: offerLabel
-  });
+  };
+  var lead = isBathTest
+    ? { ok: false, text: 'SKIP (test order)' }
+    : sendCapi_('Lead', Object.assign({ eventId: eventId }, bathCapiBase));
+  var purchase = isBathTest
+    ? { ok: false, text: 'SKIP (test order)' }
+    : sendCapi_('Purchase', Object.assign({ eventId: bathPurEventId }, bathCapiBase));
 
   // 4) Instant Telegram alert via unified notifyTelegram_
   var tg = { ok: false, status: 'ERR' };
@@ -1094,8 +1119,12 @@ function handleBathroomPost_(o) {
         var sh2 = bathSheet_();
         if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
         if (rowIndex > 1) {
-          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text + ' | Purchase ' + purchase.text);
           sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          if (purchase.ok) {
+            sh2.getRange(rowIndex, 18).setValue(true);
+            sh2.getRange(rowIndex, 19).setValue(new Date());
+          }
           sh2.getRange(rowIndex, 20).setValue(csStatus);
           sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
         }
@@ -1195,17 +1224,23 @@ function handleConfortMamanPost_(o) {
     return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, dedup: true });
   }
 
-  // 2) Server-side Meta CAPI Lead (skipped automatically on owner test orders to keep Meta algorithm 100% clean)
+  // 2) Server-side Meta CAPI Lead + instant Purchase on Pixel 1521469313162842 (skipped on owner test orders)
+  var purchaseEventId = clean_(o.purchase_event_id, 80).replace(/[^\w-]/g, '') || ('pur_' + (rawId || ref));
   var isTest = isTestOrder_(o, nom, src);
+  var cmCapiBase = {
+    pixelId: DZ_META_PIXEL_ID,
+    externalId: ref, nom: nom, phoneE164: phone.e164,
+    city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
+    userAgent: userAgent, sourceUrl: sourceUrl,
+    contentId: 'confort-maman-belt-3in1',
+    contentName: 'Confort Maman 3-in-1 Maternity Support Belt'
+  };
   var lead = isTest
     ? { ok: false, text: 'SKIP (test order — Meta algorithm protected)' }
-    : sendCapi_('Lead', {
-        eventId: eventId, externalId: ref, nom: nom, phoneE164: phone.e164,
-        city: displayCity, q: q, total: total, fbp: fbp, fbc: fbc,
-        userAgent: userAgent, sourceUrl: sourceUrl,
-        contentId: 'confort-maman-belt-3in1',
-        contentName: 'Confort Maman 3-in-1 Maternity Support Belt'
-      });
+    : sendCapi_('Lead', Object.assign({ eventId: eventId }, cmCapiBase));
+  var purchase = isTest
+    ? { ok: false, text: 'SKIP (test order — Meta algorithm protected)' }
+    : sendCapi_('Purchase', Object.assign({ eventId: purchaseEventId }, cmCapiBase));
 
   // 3) Instant Telegram alert via unified notifyTelegram_
   var tg = { ok: false, status: 'ERR' };
@@ -1226,7 +1261,7 @@ function handleConfortMamanPost_(o) {
     console.warn('confort_maman telegram: ' + tgErr);
   }
 
-  // 4) Update Sheet row with CAPI + Telegram status
+  // 4) Update Sheet row with CAPI (Lead + Purchase) + Telegram status (purchase_sent=true prevents onEdit duplicate)
   if (rowIndex > 1) {
     var lock2 = LockService.getScriptLock();
     try {
@@ -1234,8 +1269,12 @@ function handleConfortMamanPost_(o) {
         var sh2 = confortMamanSheet_();
         if (String(sh2.getRange(rowIndex, 10).getValue()) !== ref) rowIndex = findRowInCol_(sh2, 10, ref);
         if (rowIndex > 1) {
-          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text);
+          sh2.getRange(rowIndex, 11).setValue('Lead ' + lead.text + ' | Purchase ' + purchase.text);
           sh2.getRange(rowIndex, 17).setValue(lead.ok);
+          if (purchase.ok) {
+            sh2.getRange(rowIndex, 18).setValue(true);
+            sh2.getRange(rowIndex, 19).setValue(new Date());
+          }
           sh2.getRange(rowIndex, ensureCol_(sh2, 'TG_Status')).setValue(tg.status);
         }
       }
@@ -1246,7 +1285,7 @@ function handleConfortMamanPost_(o) {
     }
   }
 
-  return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, capi: lead.ok, telegram: tg.ok });
+  return out({ ok: true, order: ref, sheet: CONFORT_MAMAN_SHEET, capi: lead.ok, purchaseCapi: purchase.ok, telegram: tg.ok });
 }
 
 // =====================================================================================
@@ -1408,8 +1447,12 @@ function sendCapi_(eventName, info) {
       return { ok: false, text: 'SKIP (test order — Meta algorithm protected)' };
     }
     var props = PropertiesService.getScriptProperties();
-    var token = props.getProperty('META_CAPI_TOKEN');
-    if (!token) return { ok: false, text: 'SKIP (no META_CAPI_TOKEN)' };
+    var pixelId = String((info && info.pixelId) || META_PIXEL_ID);
+    var token = (info && info.capiToken) ||
+      (pixelId === DZ_META_PIXEL_ID
+        ? (props.getProperty('DZ_META_CAPI_TOKEN') || props.getProperty('META_CAPI_TOKEN'))
+        : props.getProperty('META_CAPI_TOKEN'));
+    if (!token) return { ok: false, text: 'SKIP (no CAPI token for ' + pixelId + ')' };
     if (!/^212[5-7]\d{8}$/.test(String(info.phoneE164 || ''))) return { ok: false, text: 'ERR phone' };
     if (!(+info.total > 0)) return { ok: false, text: 'ERR value' };
     var testCode = (props.getProperty('META_TEST_EVENT_CODE') || '').trim();
@@ -1433,7 +1476,7 @@ function sendCapi_(eventName, info) {
     var payload = { data: [ev] };
     if (testCode) payload.test_event_code = testCode;
 
-    var url = 'https://graph.facebook.com/' + META_GRAPH_VER + '/' + META_PIXEL_ID + '/events?access_token=' + encodeURIComponent(token);
+    var url = 'https://graph.facebook.com/' + META_GRAPH_VER + '/' + pixelId + '/events?access_token=' + encodeURIComponent(token);
     var res = UrlFetchApp.fetch(url, {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       payload: JSON.stringify(payload)
@@ -1519,18 +1562,22 @@ function standardStatusRow_(sh, c, r, sheetName) {
   var contentId = 'melatonine-gummies';
   var contentName = 'Mélatonine Gummies · Sommeil & Récupération';
   var defaultUrl = MEL_DEFAULT_SOURCE_URL;
+  var rowPixelId = META_PIXEL_ID;
   if (sheetName === PACK_GUMMIES_SHEET) {
     contentId = PACK_CONFIGS.bundle.contentId;
     contentName = PACK_CONFIGS.bundle.contentName;
     defaultUrl = PACK_CONFIGS.bundle.defaultUrl;
+    rowPixelId = DZ_META_PIXEL_ID;
   } else if (sheetName === PACK_SLEEP_VITC_SHEET) {
     contentId = PACK_CONFIGS.sleep_vitc_pack.contentId;
     contentName = PACK_CONFIGS.sleep_vitc_pack.contentName;
     defaultUrl = PACK_CONFIGS.sleep_vitc_pack.defaultUrl;
+    rowPixelId = DZ_META_PIXEL_ID;
   } else if (sheetName === CONFORT_MAMAN_SHEET) {
     contentId = 'confort-maman-belt-3in1';
     contentName = 'Confort Maman 3-in-1 Maternity Support Belt';
     defaultUrl = CONFORT_MAMAN_DEFAULT_SOURCE_URL;
+    rowPixelId = DZ_META_PIXEL_ID;
   } else if (sheetName === OTHER_SHEET_NAME) {
     contentId = String(get('Product') || 'other-product');
     contentName = offerText || contentId;
@@ -1538,6 +1585,7 @@ function standardStatusRow_(sh, c, r, sheetName) {
   }
 
   var res = sendCapi_('Purchase', {
+    pixelId: rowPixelId,
     eventId: 'purchase_' + ref, externalId: ref,
     nom: get('Full Name'), phoneE164: phone.e164, city: get('City'), q: q, total: total,
     fbp: String(get('fbp') || ''), fbc: String(get('fbc') || ''),
@@ -1590,6 +1638,7 @@ function bathStatusRow_(sh, c, r) {
     return;
   }
   var res = sendCapi_('Purchase', {
+    pixelId: DZ_META_PIXEL_ID,
     eventId: 'purchase_' + ref, externalId: ref,
     nom: get('Full Name'), phoneE164: phone.e164, city: get('City'),
     q: total >= 399 ? 4 : (total >= 249 ? 2 : 1), total: total,
