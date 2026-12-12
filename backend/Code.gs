@@ -1906,6 +1906,12 @@ function setupTracking() {
   Logger.log('Setup OK: ' + JSON.stringify(getHealthStatus_()));
 }
 
+/** Run once from the editor to authorize writing to the isolated TajerCOD Google Sheet. */
+function authorizeTajerCod() {
+  var ss = SpreadsheetApp.openById(TAJERCOD_CM_SHEET_ID);
+  Logger.log('TajerCOD sheet OK: ' + ss.getName());
+}
+
 /** Run once from the editor to verify MO_API_KEY. */
 function testKey() { CacheService.getScriptCache().remove('cities'); Logger.log(cities_().length + ' villes'); }
 
